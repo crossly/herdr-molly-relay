@@ -21,7 +21,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/mollystudio/herdr-molly-relay/internal/protocol"
+	"github.com/crossly/herdr-molly-relay/internal/protocol"
 )
 
 const (

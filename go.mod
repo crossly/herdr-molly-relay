@@ -1,4 +1,4 @@
-module github.com/mollystudio/herdr-molly-relay
+module github.com/crossly/herdr-molly-relay
 
 go 1.22.0
 

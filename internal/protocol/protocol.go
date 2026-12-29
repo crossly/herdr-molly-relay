@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	RelayVersion  = "0.1.0"
+	RelayVersion  = "2026.12.29.1"
 	RelayProtocol = 1
 	ClientHeader  = "X-Herdr-Client"
 )

@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mollystudio/herdr-molly-relay/internal/protocol"
+	"github.com/crossly/herdr-molly-relay/internal/protocol"
 )
 
 func writeMockHerdr(t *testing.T, scriptBody string) string {

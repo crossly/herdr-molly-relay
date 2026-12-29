@@ -21,14 +21,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mollystudio/herdr-molly-relay/internal/blob"
-	"github.com/mollystudio/herdr-molly-relay/internal/config"
-	"github.com/mollystudio/herdr-molly-relay/internal/herdr"
-	"github.com/mollystudio/herdr-molly-relay/internal/hostsvc"
-	"github.com/mollystudio/herdr-molly-relay/internal/protocol"
-	"github.com/mollystudio/herdr-molly-relay/internal/pty"
-	"github.com/mollystudio/herdr-molly-relay/internal/transcript"
-	"github.com/mollystudio/herdr-molly-relay/internal/ws"
+	"github.com/crossly/herdr-molly-relay/internal/blob"
+	"github.com/crossly/herdr-molly-relay/internal/config"
+	"github.com/crossly/herdr-molly-relay/internal/herdr"
+	"github.com/crossly/herdr-molly-relay/internal/hostsvc"
+	"github.com/crossly/herdr-molly-relay/internal/protocol"
+	"github.com/crossly/herdr-molly-relay/internal/pty"
+	"github.com/crossly/herdr-molly-relay/internal/transcript"
+	"github.com/crossly/herdr-molly-relay/internal/ws"
 )
 
 const (
