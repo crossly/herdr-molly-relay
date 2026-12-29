@@ -413,6 +413,7 @@ func (g *Gateway) handleBlobRead(w http.ResponseWriter, r *http.Request) {
 
 func (g *Gateway) handleWS(w http.ResponseWriter, r *http.Request) {
 	if !checkWSOrigin(r) {
+		log.Printf("rejected WS Origin=%q Host=%q RemoteAddr=%q", r.Header.Get("Origin"), r.Host, r.RemoteAddr)
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"ok":    false,
 			"code":  "forbidden_origin",
@@ -482,7 +483,8 @@ func checkWSOrigin(r *http.Request) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
-	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") &&
+		!strings.EqualFold(u.Scheme, "ws") && !strings.EqualFold(u.Scheme, "wss") {
 		return false
 	}
 	if isLoopbackHost(u.Hostname()) {
@@ -494,6 +496,18 @@ func checkWSOrigin(r *http.Request) bool {
 	}
 	if strings.EqualFold(u.Host, reqHost) {
 		return true
+	}
+	// HarmonyOS libwebsockets synthesizes `Origin: http://<target-host>` (omitting the non-default port)
+	// when connecting to `ws://<target-host>:18735`. Allow portless same-host Origins while still
+	// rejecting mismatched explicit ports (e.g. http://100.64.1.2:9999) and cross-origin hosts.
+	if u.Port() == "" {
+		reqHostname := reqHost
+		if h, _, splitErr := net.SplitHostPort(reqHost); splitErr == nil {
+			reqHostname = h
+		}
+		if strings.EqualFold(strings.Trim(u.Hostname(), "[]"), strings.Trim(reqHostname, "[]")) {
+			return true
+		}
 	}
 	return strings.EqualFold(normalizeHostPort(u.Host, u.Scheme), normalizeHostPort(reqHost, u.Scheme))
 }
@@ -507,7 +521,7 @@ func normalizeHostPort(hostport, scheme string) string {
 	h, p, err := net.SplitHostPort(hostport)
 	if err != nil {
 		h = strings.Trim(hostport, "[]")
-		if strings.EqualFold(scheme, "https") {
+		if strings.EqualFold(scheme, "https") || strings.EqualFold(scheme, "wss") {
 			p = "443"
 		} else {
 			p = "80"

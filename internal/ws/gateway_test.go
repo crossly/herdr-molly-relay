@@ -1109,6 +1109,9 @@ func TestWSOriginCheckAndFsReadChunkAliases(t *testing.T) {
 	}{
 		{"", "100.64.1.2:18735", true},
 		{"http://100.64.1.2:18735", "100.64.1.2:18735", true},
+		{"http://10.0.2.2", "10.0.2.2:18735", true},
+		{"ws://100.64.1.2:18735", "100.64.1.2:18735", true},
+		{"wss://relay.example.com", "relay.example.com:443", true},
 		{"https://relay.example.com", "relay.example.com:443", true},
 		{"http://[::1]:5173", "100.64.1.2:18735", true},
 		{"http://127.0.0.1:8080", "100.64.1.2:18735", true},
