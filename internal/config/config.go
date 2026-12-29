@@ -158,6 +158,11 @@ func LoadOrCreate(path string) (Config, string, bool, error) {
 		created = true
 		needsSave = true
 	} else {
+		if info, statErr := os.Stat(path); statErr == nil && info.Mode().Perm()&0o077 != 0 {
+			if chmodErr := os.Chmod(path, 0o600); chmodErr != nil {
+				return Config{}, path, false, fmt.Errorf("tighten config permissions %s: %w", path, chmodErr)
+			}
+		}
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return Config{}, path, false, fmt.Errorf("parse config %s: %w", path, err)
 		}
@@ -291,6 +296,18 @@ func isPrivateLANIPv4(v4 net.IP) bool {
 		return true
 	}
 	return false
+}
+
+// MaskToken redacts a bearer token for safe display in logs and banners.
+// Tokens with at least 12 characters keep the first 4 and last 4 runes separated by "…";
+// shorter or empty tokens return "****".
+func MaskToken(token string) string {
+	token = strings.TrimSpace(token)
+	runes := []rune(token)
+	if len(runes) < 12 {
+		return "****"
+	}
+	return string(runes[:4]) + "…" + string(runes[len(runes)-4:])
 }
 
 // BuildPairURI formats a Molly Herdr relay pairing deep link:

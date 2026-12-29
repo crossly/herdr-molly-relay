@@ -482,6 +482,106 @@ wait
 	waitForPIDDead(t, grand, 3*time.Second)
 }
 
+func TestOpenWithOptionsSessionFlag(t *testing.T) {
+	dir := t.TempDir()
+	argsWorkFile := filepath.Join(dir, "work.args")
+	argsDefaultFile := filepath.Join(dir, "default.args")
+
+	mockBin := writeMockHerdr(t, `
+out_file="$MOCK_ARGS_FILE"
+printf '%s\n' "$@" > "$out_file"
+printf '{"type":"terminal.frame","encoding":"ansi","bytes":"aGVsbG8="}\n'
+`)
+
+	mgr := NewManager(mockBin)
+	defer mgr.CloseAll()
+
+	// Non-default session passes --session <name> before terminal session ...
+	t.Setenv("MOCK_ARGS_FILE", argsWorkFile)
+	exited := make(chan struct{}, 1)
+	err := mgr.OpenWithOptions(context.Background(), OpenOptions{
+		SID:      "s-work",
+		PaneID:   "pane-99",
+		Cols:     100,
+		Rows:     35,
+		Takeover: true,
+		Session:  "work",
+	}, func(env protocol.Envelope) {
+		if env.T == "pty.status" && env.Live != nil && !*env.Live {
+			select {
+			case exited <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(work) failed: %v", err)
+	}
+	select {
+	case <-exited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for work session exit")
+	}
+
+	rawArgs, err := os.ReadFile(argsWorkFile)
+	if err != nil {
+		t.Fatalf("read work args: %v", err)
+	}
+	wantWork := []string{"--session", "work", "terminal", "session", "control", "pane-99", "--takeover", "--cols", "100", "--rows", "35"}
+	gotWork := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	if strings.Join(gotWork, "|") != strings.Join(wantWork, "|") {
+		t.Fatalf("work session args mismatch:\ngot:  %v\nwant: %v", gotWork, wantWork)
+	}
+
+	// Session == "default" must omit --session
+	t.Setenv("MOCK_ARGS_FILE", argsDefaultFile)
+	exited2 := make(chan struct{}, 1)
+	err = mgr.OpenWithOptions(context.Background(), OpenOptions{
+		SID:      "s-def",
+		PaneID:   "pane-1",
+		Cols:     80,
+		Rows:     24,
+		Takeover: false,
+		Session:  "default",
+	}, func(env protocol.Envelope) {
+		if env.T == "pty.status" && env.Live != nil && !*env.Live {
+			select {
+			case exited2 <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(default) failed: %v", err)
+	}
+	select {
+	case <-exited2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for default session exit")
+	}
+
+	rawArgs, err = os.ReadFile(argsDefaultFile)
+	if err != nil {
+		t.Fatalf("read default args: %v", err)
+	}
+	wantDefault := []string{"terminal", "session", "observe", "pane-1", "--cols", "80", "--rows", "24"}
+	gotDefault := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	if strings.Join(gotDefault, "|") != strings.Join(wantDefault, "|") {
+		t.Fatalf("default session args mismatch:\ngot:  %v\nwant: %v", gotDefault, wantDefault)
+	}
+
+	// Invalid session names must be rejected
+	for _, bad := range []string{"../evil", "a/b", `a\b`, "..", ".", "--inject"} {
+		if err := mgr.OpenWithOptions(context.Background(), OpenOptions{
+			SID:     "s-bad",
+			PaneID:  "pane-1",
+			Session: bad,
+		}, nil); err == nil {
+			t.Fatalf("expected invalid session %q to be rejected", bad)
+		}
+	}
+}
+
 func readPID(t *testing.T, path string) int {
 	t.Helper()
 	var pid int

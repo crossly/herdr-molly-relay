@@ -21,6 +21,8 @@ const (
 	defaultMaxUploadBytes int64 = 20 << 20 // 20 MiB
 	defaultReadMaxBytes   int64 = 5 << 20  // 5 MiB
 	hardReadMaxBytes      int64 = 20 << 20 // 20 MiB
+	uploadReadDeadline          = 60 * time.Second
+	readWriteDeadline           = 30 * time.Second
 )
 
 // PathResolver validates and resolves a raw client path to an authorized local path.
@@ -68,6 +70,9 @@ func (h *Handler) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(uploadReadDeadline))
+
 	rawPane := r.URL.Query().Get("pane_id")
 	rawName := r.URL.Query().Get("name")
 
@@ -87,13 +92,18 @@ func (h *Handler) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "failed to resolve upload root")
 		return
 	}
+	if err := ensureSafeUploadDir(absRoot); err != nil {
+		writeJSONError(w, http.StatusForbidden, fmt.Sprintf("unsafe upload root: %v", err))
+		return
+	}
+
 	paneDir := filepath.Join(absRoot, safePane)
 	if !isWithinRoot(absRoot, paneDir) {
 		writeJSONError(w, http.StatusBadRequest, "path traversal rejected")
 		return
 	}
-	if err := os.MkdirAll(paneDir, 0o750); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to prepare upload directory")
+	if err := ensureSafeUploadDir(paneDir); err != nil {
+		writeJSONError(w, http.StatusForbidden, fmt.Sprintf("unsafe upload directory: %v", err))
 		return
 	}
 
@@ -144,7 +154,7 @@ func (h *Handler) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := os.Chmod(tmpPath, 0o640); err != nil {
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to set upload permissions")
 		return
 	}
@@ -170,6 +180,9 @@ func (h *Handler) HandleRead(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(readWriteDeadline))
 
 	rawPath := r.URL.Query().Get("path")
 	if strings.TrimSpace(rawPath) == "" {
@@ -298,6 +311,29 @@ func sanitizeSegment(raw, fallback string) (string, error) {
 		return "", errors.New("empty segment after sanitization")
 	}
 	return out, nil
+}
+
+func ensureSafeUploadDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			return mkErr
+		}
+		info, err = os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("symlink is not allowed")
+	}
+	if !info.IsDir() {
+		return errors.New("path is not a directory")
+	}
+	return nil
 }
 
 func isWithinRoot(absRoot, target string) bool {

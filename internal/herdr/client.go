@@ -68,6 +68,22 @@ func (e *RpcError) Error() string {
 	}
 }
 
+// ErrorCode returns the machine-readable Herdr RPC error code.
+func (e *RpcError) ErrorCode() string {
+	if e == nil {
+		return ""
+	}
+	return e.Code
+}
+
+// ErrorMessage returns the human-readable Herdr RPC error message.
+func (e *RpcError) ErrorMessage() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
 // Client communicates with the local Herdr daemon over its newline-delimited JSON
 // Unix domain socket (Protocol 22).
 type Client struct {
@@ -479,15 +495,23 @@ func (c *Client) runEventLoop(ctx context.Context, onEvent func(eventKind string
 			return
 		}
 
-		// If the server rejected the typed Subscription objects with an RPC error
-		// before establishing the stream, immediately retry once with legacy string names.
+		// If the server explicitly rejected Protocol 22 typed Subscription objects with a
+		// schema/type/invalid-params RPC error before establishing the stream, immediately
+		// retry once with legacy string names.
 		if !established && tryFallback && !useLegacyStrings {
 			useLegacyStrings = true
 			continue
 		}
 
 		if established {
+			// Reset backoff and prefer Protocol 22 again on reconnect so a daemon upgrade
+			// or transient legacy session never permanently locks out Protocol 22.
 			backoff = minBackoff
+			useLegacyStrings = false
+		} else if useLegacyStrings {
+			// Legacy attempt failed to establish (either schema rejection or transient error);
+			// alternate back to Protocol 22 on the next attempt after backoff.
+			useLegacyStrings = false
 		}
 
 		if !sleepWithContext(ctx, backoff) {
@@ -506,7 +530,7 @@ type eventWireFrame struct {
 	OK      *bool           `json:"ok,omitempty"`
 	Result  json.RawMessage `json:"result,omitempty"`
 	Error   json.RawMessage `json:"error,omitempty"`
-	Event   string          `json:"event,omitempty"`
+	Event   json.RawMessage `json:"event,omitempty"`
 	Kind    string          `json:"kind,omitempty"`
 	Type    string          `json:"type,omitempty"`
 	Data    json.RawMessage `json:"data,omitempty"`
@@ -576,20 +600,31 @@ func (c *Client) subscribeOnce(
 			continue
 		}
 
-		// Handle RPC error frame (e.g. invalid_request on subscription schema mismatch).
+		// Handle RPC error frame; only trigger legacy fallback when the error explicitly
+		// indicates a subscription schema/type/invalid-params rejection.
 		if hasJSONValue(frame.Error) || (frame.OK != nil && !*frame.OK) {
 			rpcErr := parseRPCError(frame.Error)
-			return established, !established, rpcErr
+			return established, !established && isSubscriptionSchemaError(rpcErr), rpcErr
 		}
 
-		// Skip initial subscription_started acknowledgement.
+		// Skip initial subscription_started acknowledgement and pure pong control frames.
 		if isSubscriptionAck(reqID, &frame) {
 			established = true
+			continue
+		}
+		if isPongControlFrame(&frame) {
 			continue
 		}
 
 		eventKind, payload := extractEvent(&frame, line)
 		if eventKind == "" {
+			continue
+		}
+		if eventKind == "subscription_started" {
+			established = true
+			continue
+		}
+		if eventKind == "pong" {
 			continue
 		}
 
@@ -608,8 +643,54 @@ func (c *Client) subscribeOnce(
 	return established, false, io.EOF
 }
 
+// isSubscriptionSchemaError reports whether err is a structured RPC rejection
+// indicating a subscription schema, type, or parameter shape mismatch (as opposed
+// to transient socket EOF, timeout, or server-side errors).
+func isSubscriptionSchemaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpcErr *RpcError
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	code := strings.ToLower(strings.TrimSpace(rpcErr.Code))
+	switch code {
+	case "invalid_params", "invalid_arguments", "invalid_argument",
+		"parse_error", "schema_error", "type_error", "deserialize_error",
+		"validation_error":
+		return true
+	}
+
+	msg := strings.ToLower(strings.TrimSpace(rpcErr.Message))
+	for _, needle := range []string{
+		"expected string",
+		"expected a string",
+		"string array",
+		"must be a string",
+		"invalid type",
+		"invalid_type",
+		"type mismatch",
+		"invalid params",
+		"invalid_params",
+		"schema",
+		"deserialize",
+		"unmarshal",
+		"unknown variant",
+		"did not match any variant",
+		"invalid subscription",
+		"unsupported subscription",
+		"missing field",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func isSubscriptionAck(reqID string, frame *eventWireFrame) bool {
-	if frame.Event != "" || frame.Kind != "" {
+	if hasJSONValue(frame.Event) || frame.Kind != "" {
 		return false
 	}
 	if frame.Type == "subscription_started" {
@@ -631,29 +712,109 @@ func isSubscriptionAck(reqID string, frame *eventWireFrame) bool {
 	return false
 }
 
-func extractEvent(frame *eventWireFrame, rawLine []byte) (string, json.RawMessage) {
-	kind := firstNonEmpty(frame.Event, frame.Kind, frame.Type)
-	var payload json.RawMessage
-	switch {
-	case hasJSONValue(frame.Data):
-		payload = append(json.RawMessage(nil), frame.Data...)
-	case hasJSONValue(frame.Payload):
-		payload = append(json.RawMessage(nil), frame.Payload...)
-	case hasJSONValue(frame.Params):
-		payload = append(json.RawMessage(nil), frame.Params...)
-	default:
-		payload = append(json.RawMessage(nil), rawLine...)
+func isPongControlFrame(frame *eventWireFrame) bool {
+	if hasJSONValue(frame.Event) || frame.Kind != "" {
+		return false
 	}
-
-	if kind == "" && len(payload) > 0 {
-		var inner struct {
+	if frame.Type == "pong" {
+		return true
+	}
+	if hasJSONValue(frame.Result) {
+		var res struct {
 			Type string `json:"type"`
 		}
-		if json.Unmarshal(payload, &inner) == nil {
-			kind = inner.Type
+		if json.Unmarshal(frame.Result, &res) == nil && res.Type == "pong" {
+			return true
 		}
 	}
-	return kind, payload
+	return false
+}
+
+// extractEvent extracts the canonical event kind across all 4 Herdr serde event shapes
+// while preserving the FULL unstripped raw Herdr event JSON object as payload:
+//  1. Adjacently tagged string: {"event":"pane_scroll_changed","data":{...}}
+//  2. Internally tagged type:   {"type":"pane_output_matched","pane_id":"w1:p1",...}
+//  3. Nested object under event: {"event":{"type":"pane_scroll_changed","data":{...}}}
+//  4. Externally tagged enum:   {"pane_scroll_changed":{"pane_id":"w1:p1",...}}
+func extractEvent(frame *eventWireFrame, rawLine []byte) (string, json.RawMessage) {
+	kind := firstNonEmpty(
+		extractEventKindFromRaw(frame.Event),
+		frame.Kind,
+		frame.Type,
+	)
+	if kind == "" {
+		kind = extractSingleKeyEnum(rawLine)
+	}
+	if kind == "" {
+		for _, innerRaw := range []json.RawMessage{frame.Data, frame.Payload, frame.Params} {
+			if !hasJSONValue(innerRaw) {
+				continue
+			}
+			var inner struct {
+				Type string `json:"type"`
+				Kind string `json:"kind"`
+			}
+			if json.Unmarshal(innerRaw, &inner) == nil {
+				if k := firstNonEmpty(inner.Type, inner.Kind); k != "" {
+					kind = strings.TrimSpace(k)
+					break
+				}
+			}
+		}
+	}
+	return kind, append(json.RawMessage(nil), rawLine...)
+}
+
+func extractEventKindFromRaw(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	if trimmed[0] == '{' {
+		var nested struct {
+			Type  string          `json:"type"`
+			Kind  string          `json:"kind"`
+			Event json.RawMessage `json:"event"`
+		}
+		if json.Unmarshal(trimmed, &nested) == nil {
+			if k := firstNonEmpty(nested.Type, nested.Kind); k != "" {
+				return strings.TrimSpace(k)
+			}
+			if hasJSONValue(nested.Event) {
+				if k := extractEventKindFromRaw(nested.Event); k != "" {
+					return k
+				}
+			}
+		}
+		if k := extractSingleKeyEnum(trimmed); k != "" {
+			return k
+		}
+	}
+	return ""
+}
+
+func extractSingleKeyEnum(raw []byte) string {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil || len(m) != 1 {
+		return ""
+	}
+	for k := range m {
+		k = strings.TrimSpace(k)
+		switch k {
+		case "", "id", "ok", "result", "error", "event", "kind", "type", "data", "payload", "params":
+			return ""
+		default:
+			return k
+		}
+	}
+	return ""
 }
 
 func (c *Client) resolveSocketPath(session string) (string, error) {

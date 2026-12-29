@@ -562,3 +562,240 @@ func TestCallContextCancellation(t *testing.T) {
 		t.Fatalf("cancellation took too long: %v", time.Since(start))
 	}
 }
+
+func TestRpcErrorAccessors(t *testing.T) {
+	err := &RpcError{Code: "method_unsupported", Message: "not supported"}
+	if got := err.ErrorCode(); got != "method_unsupported" {
+		t.Fatalf("ErrorCode() = %q, want method_unsupported", got)
+	}
+	if got := err.ErrorMessage(); got != "not supported" {
+		t.Fatalf("ErrorMessage() = %q, want not supported", got)
+	}
+
+	var nilErr *RpcError
+	if got := nilErr.ErrorCode(); got != "" {
+		t.Fatalf("nil.ErrorCode() = %q, want empty", got)
+	}
+	if got := nilErr.ErrorMessage(); got != "" {
+		t.Fatalf("nil.ErrorMessage() = %q, want empty", got)
+	}
+}
+
+func TestStartEventLoopAllFourSerdeShapesAndUnstrippedPayload(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "herdr.sock")
+
+	type receivedEvent struct {
+		kind    string
+		payload string
+	}
+	eventsCh := make(chan receivedEvent, 16)
+
+	expectedFrames := []struct {
+		raw      string
+		wantKind string
+	}{
+		{
+			raw:      `{"event":"pane_scroll_changed","data":{"pane_id":"w1:p1","offset":42}}`,
+			wantKind: "pane_scroll_changed",
+		},
+		{
+			raw:      `{"type":"pane_output_matched","pane_id":"w1:p1","match":"DONE"}`,
+			wantKind: "pane_output_matched",
+		},
+		{
+			raw:      `{"event":{"type":"pane_scroll_changed","data":{"pane_id":"w1:p1","offset":99}}}`,
+			wantKind: "pane_scroll_changed",
+		},
+		{
+			raw:      `{"pane_scroll_changed":{"pane_id":"w1:p1","offset":7}}`,
+			wantKind: "pane_scroll_changed",
+		},
+		{
+			raw:      `{"event":"pane.closed","data":{"pane_id":"w1:p2"}}`,
+			wantKind: "pane.closed",
+		},
+	}
+
+	startMockUnixServer(t, sock, func(conn net.Conn, req mockRequest) {
+		// Send control acks that MUST be skipped.
+		_, _ = fmt.Fprintf(conn, `{"id":%q,"result":{"type":"subscription_started"}}`+"\n", req.ID)
+		_, _ = fmt.Fprintf(conn, `{"type":"subscription_started"}`+"\n")
+		_, _ = fmt.Fprintf(conn, `{"type":"pong","version":"0.9.5"}`+"\n")
+		_, _ = fmt.Fprintf(conn, `{"event":"pong"}`+"\n")
+		_, _ = fmt.Fprintf(conn, `{"event":{"type":"pong"}}`+"\n")
+		_, _ = fmt.Fprintf(conn, `{"result":{"type":"pong"}}`+"\n")
+
+		// Send all 4 serde shapes + pane.closed.
+		for _, f := range expectedFrames {
+			_, _ = fmt.Fprintf(conn, "%s\n", f.raw)
+		}
+
+		buf := make([]byte, 16)
+		_, _ = conn.Read(buf)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := NewClient(sock, "")
+	c.eventBackoffMin = 25 * time.Millisecond
+	c.eventBackoffMax = 100 * time.Millisecond
+	c.StartEventLoop(ctx, func(kind string, payload json.RawMessage) {
+		eventsCh <- receivedEvent{kind: kind, payload: string(payload)}
+	})
+
+	for i, want := range expectedFrames {
+		select {
+		case got := <-eventsCh:
+			if got.kind != want.wantKind {
+				t.Fatalf("frame %d: eventKind = %q, want %q (payload=%s)", i, got.kind, want.wantKind, got.payload)
+			}
+			if got.payload != want.raw {
+				t.Fatalf("frame %d: payload was modified/stripped!\ngot:  %s\nwant: %s", i, got.payload, want.raw)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for frame %d (%s)", i, want.wantKind)
+		}
+	}
+
+	// Ensure no stray control ack frames were delivered.
+	select {
+	case extra := <-eventsCh:
+		t.Fatalf("unexpected extra event delivered: %+v", extra)
+	case <-time.After(80 * time.Millisecond):
+	}
+}
+
+func TestStartEventLoopLegacyFallbackNotPermanent(t *testing.T) {
+	t.Run("transient_eof_and_non_schema_error_do_not_switch_to_legacy", func(t *testing.T) {
+		sock := filepath.Join(shortTempDir(t), "herdr.sock")
+
+		var attempt atomic.Int32
+		var sawLegacy atomic.Bool
+		eventsCh := make(chan string, 4)
+
+		startMockUnixServer(t, sock, func(conn net.Conn, req mockRequest) {
+			var strSubs struct {
+				Subscriptions []string `json:"subscriptions"`
+			}
+			if json.Unmarshal(req.Params, &strSubs) == nil && len(strSubs.Subscriptions) > 0 {
+				sawLegacy.Store(true)
+			}
+
+			n := attempt.Add(1)
+			switch n {
+			case 1:
+				// Transient EOF before ack.
+				return
+			case 2:
+				// Transient non-schema RPC error before ack.
+				_, _ = fmt.Fprintf(conn, `{"id":%q,"ok":false,"error":{"code":"internal_error","message":"daemon busy, retry"}}`+"\n", req.ID)
+				return
+			default:
+				_, _ = fmt.Fprintf(conn, `{"id":%q,"result":{"type":"subscription_started"}}`+"\n", req.ID)
+				_, _ = fmt.Fprintf(conn, `{"type":"pane_updated","pane_id":"p22"}`+"\n")
+				buf := make([]byte, 16)
+				_, _ = conn.Read(buf)
+			}
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		c := NewClient(sock, "")
+		c.eventBackoffMin = 20 * time.Millisecond
+		c.eventBackoffMax = 50 * time.Millisecond
+		c.StartEventLoop(ctx, func(kind string, payload json.RawMessage) {
+			eventsCh <- kind
+		})
+
+		select {
+		case kind := <-eventsCh:
+			if kind != "pane_updated" {
+				t.Fatalf("got kind %q, want pane_updated", kind)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for event after transient failures")
+		}
+
+		if sawLegacy.Load() {
+			t.Fatal("client switched to legacy string subscriptions on transient EOF/internal_error")
+		}
+	})
+
+	t.Run("resets_to_protocol22_after_legacy_session_disconnect", func(t *testing.T) {
+		sock := filepath.Join(shortTempDir(t), "herdr.sock")
+
+		var phase atomic.Int32 // 0 = legacy-only server, 1 = upgraded protocol 22 server
+		var p22AfterUpgrade atomic.Bool
+		eventsCh := make(chan string, 8)
+		dropLegacy := make(chan struct{})
+
+		startMockUnixServer(t, sock, func(conn net.Conn, req mockRequest) {
+			var typedSubs struct {
+				Subscriptions []struct {
+					Type string `json:"type"`
+				} `json:"subscriptions"`
+			}
+			isTyped := json.Unmarshal(req.Params, &typedSubs) == nil && len(typedSubs.Subscriptions) > 0 && typedSubs.Subscriptions[0].Type != ""
+
+			if phase.Load() == 0 {
+				if isTyped {
+					_, _ = fmt.Fprintf(conn, `{"id":%q,"ok":false,"error":{"code":"invalid_params","message":"expected string array"}}`+"\n", req.ID)
+					return
+				}
+				_, _ = fmt.Fprintf(conn, `{"id":%q,"ok":true,"result":{"type":"subscription_started"}}`+"\n", req.ID)
+				_, _ = fmt.Fprintf(conn, `{"event":"legacy.event","data":{"v":1}}`+"\n")
+				<-dropLegacy
+				return
+			}
+
+			// Phase 1: daemon upgraded to Protocol 22 (only accepts typed subscriptions).
+			if !isTyped {
+				_, _ = fmt.Fprintf(conn, `{"id":%q,"ok":false,"error":{"code":"invalid_params","message":"expected typed subscription objects"}}`+"\n", req.ID)
+				return
+			}
+			p22AfterUpgrade.Store(true)
+			_, _ = fmt.Fprintf(conn, `{"id":%q,"result":{"type":"subscription_started"}}`+"\n", req.ID)
+			_, _ = fmt.Fprintf(conn, `{"event":"p22.event","data":{"v":2}}`+"\n")
+			buf := make([]byte, 16)
+			_, _ = conn.Read(buf)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		c := NewClient(sock, "")
+		c.eventBackoffMin = 20 * time.Millisecond
+		c.eventBackoffMax = 50 * time.Millisecond
+		c.StartEventLoop(ctx, func(kind string, payload json.RawMessage) {
+			eventsCh <- kind
+		})
+
+		select {
+		case kind := <-eventsCh:
+			if kind != "legacy.event" {
+				t.Fatalf("expected legacy.event, got %q", kind)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for legacy.event")
+		}
+
+		// Upgrade daemon to Protocol 22 and drop legacy connection.
+		phase.Store(1)
+		close(dropLegacy)
+
+		select {
+		case kind := <-eventsCh:
+			if kind != "p22.event" {
+				t.Fatalf("expected p22.event after upgrade, got %q", kind)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for p22.event after reconnect")
+		}
+
+		if !p22AfterUpgrade.Load() {
+			t.Fatal("expected client to reconnect using Protocol 22 typed subscriptions after legacy disconnect")
+		}
+	})
+}

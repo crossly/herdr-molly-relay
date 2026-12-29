@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -260,5 +261,129 @@ func TestWatcherCallbackUnwatchAndCloseIdempotent(t *testing.T) {
 	}
 	if err := w.Watch("pane-after-close", fileA); err == nil {
 		t.Fatalf("Watch after Close should return error")
+	}
+}
+
+func TestWatcherSymlinkDirCanonicalization(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(base, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	fileA := filepath.Join(linkDir, "a.jsonl")
+	fileB := filepath.Join(realDir, "b.jsonl")
+	if err := os.WriteFile(fileA, []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, []byte("b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ch := make(chan DeltaEvent, 32)
+	w, err := NewWatcher(func(ev DeltaEvent) {
+		ch <- ev
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	// Watch fileA via symlink path and fileB via real path; both must share ONE canonical dirRefs entry.
+	if err := w.Watch("pane-link", fileA); err != nil {
+		t.Fatalf("Watch via symlink failed: %v", err)
+	}
+	if err := w.Watch("pane-real", fileB); err != nil {
+		t.Fatalf("Watch via real path failed: %v", err)
+	}
+
+	canonDir, err := filepath.EvalSymlinks(realDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonDir = filepath.Clean(canonDir)
+
+	w.mu.Lock()
+	refCount := w.dirRefs[canonDir]
+	dirKeys := len(w.dirRefs)
+	paneMapLen := len(w.dirPanes[canonDir])
+	w.mu.Unlock()
+
+	if dirKeys != 1 || refCount != 2 || paneMapLen != 2 {
+		t.Fatalf("expected unified canonical watch (dirKeys=1, refCount=2, paneMapLen=2), got dirKeys=%d refCount=%d paneMapLen=%d", dirKeys, refCount, paneMapLen)
+	}
+
+	// Unwatching pane-link must decrement canonical refcount to 1 and keep pane-real active.
+	w.Unwatch("pane-link")
+
+	w.mu.Lock()
+	refCountAfter := w.dirRefs[canonDir]
+	w.mu.Unlock()
+	if refCountAfter != 1 {
+		t.Fatalf("expected canonical refCount=1 after unwatching symlink pane, got %d", refCountAfter)
+	}
+
+	if err := os.WriteFile(fileB, []byte("b-after-unwatch-link\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.PaneID == "pane-real" && ev.SizeBytes == 21 {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for pane-real event after unwatching symlink pane")
+		}
+	}
+}
+
+func TestWatcherMaxWatchesLimit(t *testing.T) {
+	dir := t.TempDir()
+	w, err := NewWatcher(func(DeltaEvent) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	if MaxWatches != 512 {
+		t.Fatalf("expected default MaxWatches=512, got %d", MaxWatches)
+	}
+
+	// Exercise configurable cap
+	w.SetMaxWatches(3)
+	for i := 0; i < 3; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("f-%d.jsonl", i))
+		if err := os.WriteFile(p, []byte("{}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Watch(fmt.Sprintf("pane-%d", i), p); err != nil {
+			t.Fatalf("Watch %d failed unexpectedly: %v", i, err)
+		}
+	}
+
+	// Updating an existing pane at capacity must still succeed.
+	retarget := filepath.Join(dir, "retarget.jsonl")
+	_ = os.WriteFile(retarget, []byte("{}\n"), 0o644)
+	if err := w.Watch("pane-0", retarget); err != nil {
+		t.Fatalf("re-watching existing pane at capacity should succeed: %v", err)
+	}
+
+	// Adding a 4th distinct pane must fail with limit error.
+	extra := filepath.Join(dir, "extra.jsonl")
+	_ = os.WriteFile(extra, []byte("{}\n"), 0o644)
+	if err := w.Watch("pane-overflow", extra); err == nil {
+		t.Fatalf("expected error when exceeding max watch limit")
+	}
+
+	// Unwatching one pane frees a slot.
+	w.Unwatch("pane-1")
+	if err := w.Watch("pane-overflow", extra); err != nil {
+		t.Fatalf("Watch after freeing a slot should succeed: %v", err)
 	}
 }

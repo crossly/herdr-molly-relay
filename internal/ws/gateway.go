@@ -2,17 +2,21 @@ package ws
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -21,15 +25,19 @@ import (
 )
 
 const (
-	defaultReadLimit         = 8 * 1024 * 1024 // 8 MiB
-	defaultCtrlCap           = 256
-	defaultStreamCap         = 64
-	defaultWriteTimeout      = 8 * time.Second
-	defaultHeartbeatInterval = 15 * time.Second
-	defaultHeartbeatTimeout  = 5 * time.Second
-	defaultMaxConcurrentRPC  = 16
-	defaultEventRingCap      = 512
-	defaultIdempotencyTTL    = 60 * time.Second
+	defaultReadLimit           = 8 * 1024 * 1024 // 8 MiB
+	defaultCtrlCap             = 256
+	defaultStreamCap           = 64
+	defaultWriteTimeout        = 8 * time.Second
+	defaultHeartbeatInterval   = 15 * time.Second
+	defaultHeartbeatTimeout    = 5 * time.Second
+	defaultMaxConcurrentRPC    = 16
+	defaultMaxConcurrentPtyOps = 16
+	defaultEventRingCap        = 512
+	defaultIdempotencyTTL      = 60 * time.Second
+	maxWatchedPanesPerClient   = 128
+	streamOrderedWaitTimeout   = 2 * time.Second
+	clientCloseTimeout         = 1 * time.Second
 )
 
 // HerdrPingInfo captures the version/protocol metadata reported by herdr.
@@ -48,6 +56,7 @@ type HerdrClient interface {
 // HostService is the narrow interface required from internal/hostsvc.
 type HostService interface {
 	HomeDir() string
+	ResolveAllowedPath(path string) (string, error)
 	Stat(path string) (any, error)
 	ListDir(path string) (any, error)
 	ReadChunk(path string, offset int64, maxBytes int, align bool) (any, error)
@@ -78,6 +87,16 @@ type PtyController interface {
 	Scroll(sid string, dir string, lines int) error
 	Close(sid string)
 	CloseAll()
+}
+
+// PtySessionOpener is an optional extension of PtyController supporting herdr --session.
+type PtySessionOpener interface {
+	OpenWithSession(ctx context.Context, sid string, paneID string, cols int, rows int, takeover bool, session string, onFrame func(protocol.Envelope)) error
+}
+
+type codedError interface {
+	ErrorCode() string
+	ErrorMessage() string
 }
 
 // BlobHandler is the narrow interface required from internal/blob.
@@ -121,8 +140,12 @@ type Gateway struct {
 	maxConcurrentRPC  int
 	logger            *log.Logger
 
-	clientsMu sync.RWMutex
-	clients   map[*wsClient]struct{}
+	clientsMu  sync.RWMutex
+	clients    map[*wsClient]struct{}
+	nextConnID atomic.Uint64
+
+	watchMu   sync.Mutex
+	watchRefs map[string]int
 }
 
 // NewGateway initializes a Gateway with safe defaults.
@@ -172,6 +195,7 @@ func NewGateway(cfg GatewayConfig) *Gateway {
 		maxConcurrentRPC:  maxRPC,
 		logger:            logger,
 		clients:           make(map[*wsClient]struct{}),
+		watchRefs:         make(map[string]int),
 	}
 }
 
@@ -199,8 +223,14 @@ func (g *Gateway) LatestSeq() uint64 {
 
 // BroadcastEvent appends an event frame to the shared EventRing and
 // non-blockingly fans it out to every connected client's high-priority ctrlCh.
+// When a pane.closed / pane_closed event arrives, any transcript watches for
+// that pane are automatically cleaned up.
 func (g *Gateway) BroadcastEvent(eventKind string, payload any) uint64 {
 	env := g.events.Append(eventKind, payload)
+
+	if closedPaneID := extractClosedPaneID(eventKind, env.Params); closedPaneID != "" {
+		g.unwatchPaneGlobally(closedPaneID)
+	}
 
 	g.clientsMu.RLock()
 	snapshot := make([]*wsClient, 0, len(g.clients))
@@ -215,7 +245,7 @@ func (g *Gateway) BroadcastEvent(eventKind string, payload any) uint64 {
 	return env.Seq
 }
 
-// CloseAll terminates all active PTY streams and WebSocket client connections.
+// CloseAll terminates all active PTY streams and WebSocket client connections concurrently.
 func (g *Gateway) CloseAll() {
 	if g.pty != nil {
 		g.pty.CloseAll()
@@ -229,9 +259,15 @@ func (g *Gateway) CloseAll() {
 	}
 	g.clientsMu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, c := range snapshot {
-		c.close(websocket.StatusGoingAway, "relay shutting down")
+		wg.Add(1)
+		go func(client *wsClient) {
+			defer wg.Done()
+			client.closeWithTimeout(websocket.StatusGoingAway, "relay shutting down", clientCloseTimeout)
+		}(c)
 	}
+	wg.Wait()
 }
 
 func (g *Gateway) extractBearerHeader(r *http.Request) string {
@@ -249,7 +285,9 @@ func (g *Gateway) tokenMatches(provided string) bool {
 	if g.token == "" || provided == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(g.token)) == 1
+	a := sha256.Sum256([]byte(provided))
+	b := sha256.Sum256([]byte(g.token))
+	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
 }
 
 func (g *Gateway) authorizeRequest(r *http.Request, allowQuery bool) bool {
@@ -374,7 +412,19 @@ func (g *Gateway) handleBlobRead(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleWS(w http.ResponseWriter, r *http.Request) {
+	if !checkWSOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"code":  "forbidden_origin",
+			"error": "cross-origin WebSocket upgrade rejected",
+		})
+		return
+	}
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		// Origin has already been explicitly validated above by checkWSOrigin(r);
+		// keep InsecureSkipVerify here so Tailscale/LAN IP Host header quirks do
+		// not break valid same-host or native-app clients.
 		InsecureSkipVerify: true,
 	})
 	if err != nil {
@@ -384,15 +434,19 @@ func (g *Gateway) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	client := &wsClient{
-		gw:       g,
-		conn:     conn,
-		ctx:      ctx,
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		ctrlCh:   make(chan protocol.Envelope, defaultCtrlCap),
-		streamCh: make(chan protocol.Envelope, defaultStreamCap),
-		rpcSem:   make(chan struct{}, g.maxConcurrentRPC),
-		ptySIDs:  make(map[string]struct{}),
+		gw:           g,
+		connID:       g.nextConnID.Add(1),
+		conn:         conn,
+		ctx:          ctx,
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		ctrlCh:       make(chan protocol.Envelope, defaultCtrlCap),
+		streamCh:     make(chan protocol.Envelope, defaultStreamCap),
+		rpcSem:       make(chan struct{}, g.maxConcurrentRPC),
+		ptySem:       make(chan struct{}, defaultMaxConcurrentPtyOps),
+		ptySIDs:      make(map[string]uint64),
+		ptyOpMu:      make(map[string]*sync.Mutex),
+		watchedPanes: make(map[string]struct{}),
 	}
 
 	g.registerClient(client)
@@ -418,6 +472,50 @@ func (g *Gateway) handleWS(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 }
 
+func checkWSOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		// Native mobile clients (HarmonyOS / iOS / Android) omit Origin.
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	if isLoopbackHost(u.Hostname()) {
+		return true
+	}
+	reqHost := strings.TrimSpace(r.Host)
+	if reqHost == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, reqHost) {
+		return true
+	}
+	return strings.EqualFold(normalizeHostPort(u.Host, u.Scheme), normalizeHostPort(reqHost, u.Scheme))
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func normalizeHostPort(hostport, scheme string) string {
+	h, p, err := net.SplitHostPort(hostport)
+	if err != nil {
+		h = strings.Trim(hostport, "[]")
+		if strings.EqualFold(scheme, "https") {
+			p = "443"
+		} else {
+			p = "80"
+		}
+	}
+	return net.JoinHostPort(strings.ToLower(h), p)
+}
+
 func (g *Gateway) registerClient(c *wsClient) {
 	g.clientsMu.Lock()
 	g.clients[c] = struct{}{}
@@ -430,8 +528,96 @@ func (g *Gateway) unregisterClient(c *wsClient) {
 	g.clientsMu.Unlock()
 }
 
+func (g *Gateway) watchPaneForClient(c *wsClient, paneID, resolvedPath string) (string, error) {
+	g.watchMu.Lock()
+	_, already := c.watchedPanes[paneID]
+	if !already && len(c.watchedPanes) >= maxWatchedPanesPerClient {
+		g.watchMu.Unlock()
+		return "watch_limit", fmt.Errorf("client exceeded maximum watched panes (%d)", maxWatchedPanesPerClient)
+	}
+	if !already {
+		c.watchedPanes[paneID] = struct{}{}
+		g.watchRefs[paneID]++
+	}
+	g.watchMu.Unlock()
+
+	if err := g.watcher.Watch(paneID, resolvedPath); err != nil {
+		if !already {
+			g.watchMu.Lock()
+			if _, ok := c.watchedPanes[paneID]; ok {
+				delete(c.watchedPanes, paneID)
+				g.watchRefs[paneID]--
+				if g.watchRefs[paneID] <= 0 {
+					delete(g.watchRefs, paneID)
+				}
+			}
+			g.watchMu.Unlock()
+		}
+		return "watch_error", err
+	}
+	return "", nil
+}
+
+func (g *Gateway) unwatchPaneForClient(c *wsClient, paneID string) {
+	var shouldUnwatch bool
+	g.watchMu.Lock()
+	if _, ok := c.watchedPanes[paneID]; ok {
+		delete(c.watchedPanes, paneID)
+		g.watchRefs[paneID]--
+		if g.watchRefs[paneID] <= 0 {
+			delete(g.watchRefs, paneID)
+			shouldUnwatch = true
+		}
+	}
+	g.watchMu.Unlock()
+
+	if shouldUnwatch && g.watcher != nil {
+		g.watcher.Unwatch(paneID)
+	}
+}
+
+func (g *Gateway) unwatchAllForClient(c *wsClient) {
+	var toUnwatch []string
+	g.watchMu.Lock()
+	for paneID := range c.watchedPanes {
+		g.watchRefs[paneID]--
+		if g.watchRefs[paneID] <= 0 {
+			delete(g.watchRefs, paneID)
+			toUnwatch = append(toUnwatch, paneID)
+		}
+	}
+	c.watchedPanes = make(map[string]struct{})
+	g.watchMu.Unlock()
+
+	if g.watcher != nil {
+		for _, paneID := range toUnwatch {
+			g.watcher.Unwatch(paneID)
+		}
+	}
+}
+
+func (g *Gateway) unwatchPaneGlobally(paneID string) {
+	var shouldUnwatch bool
+	g.clientsMu.RLock()
+	g.watchMu.Lock()
+	if g.watchRefs[paneID] > 0 {
+		delete(g.watchRefs, paneID)
+		shouldUnwatch = true
+	}
+	for c := range g.clients {
+		delete(c.watchedPanes, paneID)
+	}
+	g.watchMu.Unlock()
+	g.clientsMu.RUnlock()
+
+	if shouldUnwatch && g.watcher != nil {
+		g.watcher.Unwatch(paneID)
+	}
+}
+
 type wsClient struct {
 	gw       *Gateway
+	connID   uint64
 	conn     *websocket.Conn
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -440,11 +626,21 @@ type wsClient struct {
 	ctrlCh   chan protocol.Envelope
 	streamCh chan protocol.Envelope
 	rpcSem   chan struct{}
+	ptySem   chan struct{}
 
 	ptyMu   sync.Mutex
-	ptySIDs map[string]struct{}
+	ptyGen  uint64
+	ptySIDs map[string]uint64
+	ptyOpMu map[string]*sync.Mutex
+
+	// watchedPanes is guarded by gw.watchMu.
+	watchedPanes map[string]struct{}
 
 	rpcWG sync.WaitGroup
+}
+
+func (c *wsClient) internalPtySID(clientSID string) string {
+	return fmt.Sprintf("c%d:%s", c.connID, clientSID)
 }
 
 func (c *wsClient) signalDone() {
@@ -453,10 +649,22 @@ func (c *wsClient) signalDone() {
 	})
 }
 
-func (c *wsClient) close(code websocket.StatusCode, reason string) {
+func (c *wsClient) closeWithTimeout(code websocket.StatusCode, reason string, timeout time.Duration) {
 	c.cancel()
 	c.signalDone()
-	_ = c.conn.Close(code, reason)
+	done := make(chan struct{})
+	go func() {
+		_ = c.conn.Close(code, reason)
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		_ = c.conn.CloseNow()
+		<-done
+	}
 }
 
 func (c *wsClient) cleanup() {
@@ -464,38 +672,61 @@ func (c *wsClient) cleanup() {
 	c.signalDone()
 	c.rpcWG.Wait()
 
+	c.gw.unwatchAllForClient(c)
+
 	c.ptyMu.Lock()
-	sids := make([]string, 0, len(c.ptySIDs))
+	clientSIDs := make([]string, 0, len(c.ptySIDs))
 	for sid := range c.ptySIDs {
-		sids = append(sids, sid)
+		clientSIDs = append(clientSIDs, sid)
 	}
-	c.ptySIDs = make(map[string]struct{})
+	c.ptySIDs = make(map[string]uint64)
+	c.ptyOpMu = make(map[string]*sync.Mutex)
 	c.ptyMu.Unlock()
 
 	if c.gw.pty != nil {
-		for _, sid := range sids {
-			c.gw.pty.Close(sid)
+		for _, clientSID := range clientSIDs {
+			c.gw.pty.Close(c.internalPtySID(clientSID))
 		}
 	}
 	_ = c.conn.CloseNow()
 }
 
-func (c *wsClient) trackPty(sid string) {
-	if sid == "" {
+func (c *wsClient) trackPty(clientSID string) uint64 {
+	if clientSID == "" {
+		return 0
+	}
+	c.ptyMu.Lock()
+	c.ptyGen++
+	gen := c.ptyGen
+	c.ptySIDs[clientSID] = gen
+	c.ptyMu.Unlock()
+	return gen
+}
+
+func (c *wsClient) untrackPty(clientSID string) {
+	c.untrackPtyGen(clientSID, 0)
+}
+
+func (c *wsClient) untrackPtyGen(clientSID string, gen uint64) {
+	if clientSID == "" {
 		return
 	}
 	c.ptyMu.Lock()
-	c.ptySIDs[sid] = struct{}{}
+	if cur, ok := c.ptySIDs[clientSID]; ok && (gen == 0 || cur == gen) {
+		delete(c.ptySIDs, clientSID)
+	}
 	c.ptyMu.Unlock()
 }
 
-func (c *wsClient) untrackPty(sid string) {
-	if sid == "" {
-		return
-	}
+func (c *wsClient) getPtyOpLock(clientSID string) *sync.Mutex {
 	c.ptyMu.Lock()
-	delete(c.ptySIDs, sid)
-	c.ptyMu.Unlock()
+	defer c.ptyMu.Unlock()
+	mu, ok := c.ptyOpMu[clientSID]
+	if !ok {
+		mu = &sync.Mutex{}
+		c.ptyOpMu[clientSID] = mu
+	}
+	return mu
 }
 
 // sendCtrlNonBlocking attempts to enqueue onto ctrlCh without ever blocking the caller.
@@ -550,6 +781,56 @@ func (c *wsClient) sendStream(env protocol.Envelope) {
 				return
 			default:
 			}
+		}
+	}
+}
+
+// sendStreamOrdered delivers a terminal lifecycle frame (e.g. pty.status live=false)
+// through streamCh so it stays strictly ordered BEHIND all earlier queued pty.frame
+// messages. It waits up to streamOrderedWaitTimeout for capacity so a stalled client
+// cannot block PTY teardown indefinitely.
+func (c *wsClient) sendStreamOrdered(env protocol.Envelope) bool {
+	var ctxDone <-chan struct{}
+	if c.ctx != nil {
+		ctxDone = c.ctx.Done()
+	}
+	select {
+	case <-c.done:
+		return false
+	case <-ctxDone:
+		return false
+	default:
+	}
+
+	select {
+	case c.streamCh <- env:
+		return true
+	default:
+	}
+
+	timer := time.NewTimer(streamOrderedWaitTimeout)
+	defer timer.Stop()
+	select {
+	case c.streamCh <- env:
+		return true
+	case <-c.done:
+		return false
+	case <-ctxDone:
+		return false
+	case <-timer.C:
+		select {
+		case <-c.streamCh:
+		default:
+		}
+		select {
+		case c.streamCh <- env:
+			return true
+		case <-c.done:
+			return false
+		case <-ctxDone:
+			return false
+		default:
+			return false
 		}
 	}
 }
@@ -634,7 +915,7 @@ func (c *wsClient) readLoop() {
 		case env.T == "req":
 			c.dispatchRPC(env)
 		case strings.HasPrefix(env.T, "pty."):
-			c.dispatchPty(env)
+			c.dispatchPty(env, data)
 		case env.T == "ping":
 			c.sendCtrlNonBlocking(protocol.Envelope{T: "pong", ID: env.ID})
 		default:
@@ -664,18 +945,38 @@ func (c *wsClient) dispatchRPC(env protocol.Envelope) {
 
 func (c *wsClient) handleRPC(env protocol.Envelope) {
 	if env.Idem != "" {
-		if cached, ok := c.gw.idem.Get(env.Idem); ok {
+		cached, finish := c.gw.idem.Begin(c.ctx, env.Idem)
+		if cached != nil {
 			cached.ID = env.ID
-			c.sendCtrl(c.ctx, cached)
+			c.sendCtrl(c.ctx, *cached)
 			return
 		}
+		if c.ctx.Err() != nil {
+			if finish != nil {
+				finish(nil)
+			}
+			return
+		}
+		var toCache *protocol.Envelope
+		defer func() {
+			if finish != nil {
+				finish(toCache)
+			}
+		}()
+
+		resp := c.executeRPC(env)
+		if resp.OK != nil && *resp.OK {
+			respCopy := resp
+			toCache = &respCopy
+		}
+		if finish != nil {
+			finish(toCache)
+		}
+		c.sendCtrl(c.ctx, resp)
+		return
 	}
 
 	resp := c.executeRPC(env)
-
-	if env.Idem != "" && resp.OK != nil && *resp.OK {
-		c.gw.idem.Put(env.Idem, resp)
-	}
 	c.sendCtrl(c.ctx, resp)
 }
 
@@ -704,12 +1005,11 @@ func (c *wsClient) executeRPC(env protocol.Envelope) protocol.Envelope {
 			return protocol.ErrResponse(env.ID, "bad_params", err.Error())
 		}
 		events, gap, latest := g.events.ReplaySince(p.LastSeq)
-		for _, evt := range events {
-			if !c.sendCtrl(ctx, evt) {
-				return protocol.ErrResponse(env.ID, "closed", "connection closed during replay")
-			}
+		if events == nil {
+			events = []protocol.Envelope{}
 		}
 		return protocol.OkResponse(env.ID, map[string]any{
+			"events":     events,
 			"replayed":   len(events),
 			"gap":        gap,
 			"latest_seq": latest,
@@ -732,7 +1032,7 @@ func (c *wsClient) executeRPC(env protocol.Envelope) protocol.Envelope {
 		}
 		raw, err := g.herdr.Call(ctx, p.Method, p.Params, p.Session)
 		if err != nil {
-			return protocol.ErrResponse(env.ID, "herdr_error", err.Error())
+			return herdrErrResponse(env.ID, err)
 		}
 		if len(raw) > 0 && json.Valid(raw) {
 			return protocol.Envelope{T: "res", ID: env.ID, OK: protocol.BoolPtr(true), Result: raw}
@@ -745,7 +1045,7 @@ func (c *wsClient) executeRPC(env protocol.Envelope) protocol.Envelope {
 		}
 		res, err := g.herdr.ListSessions(ctx)
 		if err != nil {
-			return protocol.ErrResponse(env.ID, "herdr_error", err.Error())
+			return herdrErrResponse(env.ID, err)
 		}
 		return protocol.OkResponse(env.ID, res)
 
@@ -778,20 +1078,34 @@ func (c *wsClient) executeRPC(env protocol.Envelope) protocol.Envelope {
 			return protocol.ErrResponse(env.ID, "unavailable", "host service not configured")
 		}
 		var p struct {
-			Path     string `json:"path"`
-			Offset   int64  `json:"offset"`
-			MaxBytes int    `json:"max_bytes"`
-			Max      int    `json:"max"`
-			Align    bool   `json:"align"`
+			Path           string `json:"path"`
+			Offset         *int64 `json:"offset"`
+			OffsetBytes    *int64 `json:"offset_bytes"`
+			MaxBytes       int    `json:"max_bytes"`
+			Max            int    `json:"max"`
+			Align          *bool  `json:"align"`
+			AlignToNewline *bool  `json:"align_to_newline"`
 		}
 		if err := decodeParams(env.Params, &p); err != nil {
 			return protocol.ErrResponse(env.ID, "bad_params", err.Error())
+		}
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		} else if p.OffsetBytes != nil {
+			offset = *p.OffsetBytes
+		}
+		var align bool
+		if p.Align != nil {
+			align = *p.Align
+		} else if p.AlignToNewline != nil {
+			align = *p.AlignToNewline
 		}
 		maxBytes := p.MaxBytes
 		if maxBytes == 0 {
 			maxBytes = p.Max
 		}
-		res, err := g.host.ReadChunk(p.Path, p.Offset, maxBytes, p.Align)
+		res, err := g.host.ReadChunk(p.Path, offset, maxBytes, align)
 		if err != nil {
 			return protocol.ErrResponse(env.ID, "fs_error", err.Error())
 		}
@@ -835,6 +1149,9 @@ func (c *wsClient) executeRPC(env protocol.Envelope) protocol.Envelope {
 		if g.watcher == nil {
 			return protocol.ErrResponse(env.ID, "unavailable", "transcript watcher not configured")
 		}
+		if g.host == nil {
+			return protocol.ErrResponse(env.ID, "unavailable", "host service not configured")
+		}
 		var p struct {
 			PaneID string `json:"pane_id"`
 			Path   string `json:"path"`
@@ -845,13 +1162,17 @@ func (c *wsClient) executeRPC(env protocol.Envelope) protocol.Envelope {
 		if p.PaneID == "" || p.Path == "" {
 			return protocol.ErrResponse(env.ID, "bad_params", "pane_id and path are required")
 		}
-		if err := g.watcher.Watch(p.PaneID, p.Path); err != nil {
-			return protocol.ErrResponse(env.ID, "watch_error", err.Error())
+		resolved, err := g.host.ResolveAllowedPath(p.Path)
+		if err != nil {
+			return protocol.ErrResponse(env.ID, "forbidden", err.Error())
+		}
+		if errCode, err := g.watchPaneForClient(c, p.PaneID, resolved); err != nil {
+			return protocol.ErrResponse(env.ID, errCode, err.Error())
 		}
 		return protocol.OkResponse(env.ID, map[string]any{
 			"watching": true,
 			"pane_id":  p.PaneID,
-			"path":     p.Path,
+			"path":     resolved,
 		})
 
 	case "fs.unwatch":
@@ -867,7 +1188,7 @@ func (c *wsClient) executeRPC(env protocol.Envelope) protocol.Envelope {
 		if p.PaneID == "" {
 			return protocol.ErrResponse(env.ID, "bad_params", "pane_id is required")
 		}
-		g.watcher.Unwatch(p.PaneID)
+		g.unwatchPaneForClient(c, p.PaneID)
 		return protocol.OkResponse(env.ID, map[string]any{
 			"unwatched": true,
 			"pane_id":   p.PaneID,
@@ -1024,7 +1345,7 @@ func (c *wsClient) executeRPC(env protocol.Envelope) protocol.Envelope {
 	}
 }
 
-func (c *wsClient) dispatchPty(env protocol.Envelope) {
+func (c *wsClient) dispatchPty(env protocol.Envelope, rawFrame []byte) {
 	if c.gw.pty == nil {
 		c.sendPtyError(env, "unavailable", "pty manager not configured")
 		return
@@ -1036,33 +1357,78 @@ func (c *wsClient) dispatchPty(env protocol.Envelope) {
 			c.sendPtyError(env, "bad_params", "sid and pane_id are required")
 			return
 		}
-		onFrame := func(frame protocol.Envelope) {
-			if frame.SID == "" {
-				frame.SID = env.SID
-			}
-			if frame.PaneID == "" {
-				frame.PaneID = env.PaneID
-			}
-			if isPtyStreamFrame(frame.T) {
-				c.sendStream(frame)
-			} else {
-				c.sendCtrlNonBlocking(frame)
-			}
-		}
-		if err := c.gw.pty.Open(c.ctx, env.SID, env.PaneID, env.Cols, env.Rows, env.Takeover, onFrame); err != nil {
-			c.sendPtyError(env, "pty_open_error", err.Error())
+		session := extractPtySession(rawFrame, env.Params)
+		select {
+		case c.ptySem <- struct{}{}:
+		case <-c.done:
+			return
+		case <-c.ctx.Done():
+			return
+		default:
+			c.sendPtyError(env, "busy", "too many concurrent pty operations")
 			return
 		}
-		c.trackPty(env.SID)
-		if env.ID != "" {
-			c.sendCtrlNonBlocking(protocol.OkResponse(env.ID, map[string]any{
-				"sid":     env.SID,
-				"pane_id": env.PaneID,
-				"live":    true,
-			}))
-		}
+
+		c.rpcWG.Add(1)
+		go func(req protocol.Envelope, herdrSession string) {
+			defer c.rpcWG.Done()
+			defer func() { <-c.ptySem }()
+
+			opMu := c.getPtyOpLock(req.SID)
+			opMu.Lock()
+			defer opMu.Unlock()
+
+			if c.ctx.Err() != nil {
+				return
+			}
+
+			clientSID := req.SID
+			internalSID := c.internalPtySID(clientSID)
+			gen := c.trackPty(clientSID)
+
+			onFrame := func(frame protocol.Envelope) {
+				out := frame
+				out.SID = clientSID
+				if out.PaneID == "" {
+					out.PaneID = req.PaneID
+				}
+				if out.T == "pty.status" && out.Live != nil && !*out.Live {
+					c.untrackPtyGen(clientSID, gen)
+					c.sendStreamOrdered(out)
+					return
+				}
+				if isPtyStreamFrame(out.T) {
+					c.sendStream(out)
+				} else {
+					c.sendCtrlNonBlocking(out)
+				}
+			}
+
+			var err error
+			if opener, ok := c.gw.pty.(PtySessionOpener); ok && herdrSession != "" {
+				err = opener.OpenWithSession(c.ctx, internalSID, req.PaneID, req.Cols, req.Rows, req.Takeover, herdrSession, onFrame)
+			} else {
+				err = c.gw.pty.Open(c.ctx, internalSID, req.PaneID, req.Cols, req.Rows, req.Takeover, onFrame)
+			}
+			if err != nil {
+				c.untrackPtyGen(clientSID, gen)
+				c.sendPtyError(req, "pty_open_error", err.Error())
+				return
+			}
+			if req.ID != "" {
+				c.sendCtrlNonBlocking(protocol.OkResponse(req.ID, map[string]any{
+					"sid":     clientSID,
+					"pane_id": req.PaneID,
+					"live":    true,
+				}))
+			}
+		}(env, session)
 
 	case "pty.in":
+		if env.SID == "" {
+			c.sendPtyError(env, "bad_params", "sid is required")
+			return
+		}
 		data := env.Data
 		if strings.EqualFold(env.Enc, "base64") || strings.EqualFold(env.Enc, "b64") {
 			decoded, err := base64.StdEncoding.DecodeString(env.Data)
@@ -1072,7 +1438,7 @@ func (c *wsClient) dispatchPty(env protocol.Envelope) {
 			}
 			data = string(decoded)
 		}
-		if err := c.gw.pty.SendInput(env.SID, data); err != nil {
+		if err := c.gw.pty.SendInput(c.internalPtySID(env.SID), data); err != nil {
 			c.sendPtyError(env, "pty_in_error", err.Error())
 			return
 		}
@@ -1081,7 +1447,11 @@ func (c *wsClient) dispatchPty(env protocol.Envelope) {
 		}
 
 	case "pty.keys":
-		if err := c.gw.pty.SendKeys(env.SID, env.Keys); err != nil {
+		if env.SID == "" {
+			c.sendPtyError(env, "bad_params", "sid is required")
+			return
+		}
+		if err := c.gw.pty.SendKeys(c.internalPtySID(env.SID), env.Keys); err != nil {
 			c.sendPtyError(env, "pty_keys_error", err.Error())
 			return
 		}
@@ -1090,7 +1460,11 @@ func (c *wsClient) dispatchPty(env protocol.Envelope) {
 		}
 
 	case "pty.resize":
-		if err := c.gw.pty.Resize(env.SID, env.Cols, env.Rows); err != nil {
+		if env.SID == "" {
+			c.sendPtyError(env, "bad_params", "sid is required")
+			return
+		}
+		if err := c.gw.pty.Resize(c.internalPtySID(env.SID), env.Cols, env.Rows); err != nil {
 			c.sendPtyError(env, "pty_resize_error", err.Error())
 			return
 		}
@@ -1103,7 +1477,11 @@ func (c *wsClient) dispatchPty(env protocol.Envelope) {
 		}
 
 	case "pty.scroll":
-		if err := c.gw.pty.Scroll(env.SID, env.Dir, env.Lines); err != nil {
+		if env.SID == "" {
+			c.sendPtyError(env, "bad_params", "sid is required")
+			return
+		}
+		if err := c.gw.pty.Scroll(c.internalPtySID(env.SID), env.Dir, env.Lines); err != nil {
 			c.sendPtyError(env, "pty_scroll_error", err.Error())
 			return
 		}
@@ -1112,18 +1490,135 @@ func (c *wsClient) dispatchPty(env protocol.Envelope) {
 		}
 
 	case "pty.close":
-		c.gw.pty.Close(env.SID)
-		c.untrackPty(env.SID)
-		if env.ID != "" {
-			c.sendCtrlNonBlocking(protocol.OkResponse(env.ID, map[string]any{
-				"sid":  env.SID,
-				"live": false,
-			}))
+		if env.SID == "" {
+			c.sendPtyError(env, "bad_params", "sid is required")
+			return
 		}
+		select {
+		case c.ptySem <- struct{}{}:
+		case <-c.done:
+			return
+		case <-c.ctx.Done():
+			return
+		default:
+			c.sendPtyError(env, "busy", "too many concurrent pty operations")
+			return
+		}
+
+		c.rpcWG.Add(1)
+		go func(req protocol.Envelope) {
+			defer c.rpcWG.Done()
+			defer func() { <-c.ptySem }()
+
+			opMu := c.getPtyOpLock(req.SID)
+			opMu.Lock()
+			defer opMu.Unlock()
+
+			c.gw.pty.Close(c.internalPtySID(req.SID))
+			c.untrackPty(req.SID)
+			if req.ID != "" {
+				c.sendCtrlNonBlocking(protocol.OkResponse(req.ID, map[string]any{
+					"sid":  req.SID,
+					"live": false,
+				}))
+			}
+		}(env)
 
 	default:
 		c.sendPtyError(env, "unsupported_pty_frame", fmt.Sprintf("unknown pty frame: %s", env.T))
 	}
+}
+
+func extractPtySession(rawFrame []byte, rawParams json.RawMessage) string {
+	var top struct {
+		Session string `json:"session"`
+	}
+	if len(rawFrame) > 0 && json.Unmarshal(rawFrame, &top) == nil {
+		if s := strings.TrimSpace(top.Session); s != "" {
+			return s
+		}
+	}
+	if len(rawParams) > 0 && json.Unmarshal(rawParams, &top) == nil {
+		if s := strings.TrimSpace(top.Session); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func herdrErrResponse(id string, err error) protocol.Envelope {
+	var ce codedError
+	if errors.As(err, &ce) {
+		code := strings.TrimSpace(ce.ErrorCode())
+		if code == "" {
+			code = "herdr_error"
+		}
+		msg := strings.TrimSpace(ce.ErrorMessage())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return protocol.ErrResponse(id, code, msg)
+	}
+	return protocol.ErrResponse(id, "herdr_error", err.Error())
+}
+
+func isPaneClosedKind(kind string) bool {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	return k == "pane.closed" || k == "pane_closed"
+}
+
+func extractClosedPaneID(eventKind string, rawParams json.RawMessage) string {
+	directClosed := isPaneClosedKind(eventKind)
+	if !directClosed && !strings.EqualFold(strings.TrimSpace(eventKind), "herdr.event") {
+		return ""
+	}
+	if len(rawParams) == 0 {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(rawParams, &m); err != nil || m == nil {
+		return ""
+	}
+	if directClosed {
+		return extractPaneIDFromMap(m)
+	}
+	// herdr.event wrapper: inspect inner "event" map or top-level kind/type/event.
+	if inner, ok := m["event"].(map[string]any); ok {
+		if isPaneClosedMap(inner) {
+			if pid := extractPaneIDFromMap(inner); pid != "" {
+				return pid
+			}
+		}
+	}
+	if isPaneClosedMap(m) {
+		return extractPaneIDFromMap(m)
+	}
+	return ""
+}
+
+func isPaneClosedMap(m map[string]any) bool {
+	for _, k := range []string{"kind", "type", "event"} {
+		if s, ok := m[k].(string); ok && isPaneClosedKind(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractPaneIDFromMap(m map[string]any) string {
+	for _, k := range []string{"pane_id", "paneId"} {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	for _, nestedKey := range []string{"event", "data", "payload"} {
+		if sub, ok := m[nestedKey].(map[string]any); ok {
+			if pid := extractPaneIDFromMap(sub); pid != "" {
+				return pid
+			}
+		}
+	}
+	return ""
 }
 
 func (c *wsClient) sendPtyError(env protocol.Envelope, code, msg string) {

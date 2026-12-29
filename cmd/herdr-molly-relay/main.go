@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -131,7 +132,7 @@ func runServe(args []string) error {
 	}
 	cancelEnsure()
 
-	hostService := hostsvc.NewService("")
+	hostService := hostsvc.NewService("", cfg.UploadRoot)
 	ptyManager := pty.NewManager(cfg.HerdrBin)
 	blobHandler := blob.NewHandler(cfg.UploadRoot, cfg.MaxUploadBytes, hostService.ResolveAllowedPath)
 
@@ -161,8 +162,8 @@ func runServe(args []string) error {
 		Logger:          log.Default(),
 	})
 
-	herdrClient.StartEventLoop(rootCtx, func(eventKind string, payload json.RawMessage) {
-		gw.BroadcastEvent(eventKind, payload)
+	herdrClient.StartEventLoop(rootCtx, func(_ string, payload json.RawMessage) {
+		gw.BroadcastEvent("herdr.event", payload)
 	})
 
 	listenAddr := net.JoinHostPort(cfg.Bind, strconv.Itoa(cfg.Port))
@@ -174,6 +175,8 @@ func runServe(args []string) error {
 	srv := &http.Server{
 		Handler:           gw.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	printStartupBanner(cfg, resolvedPath, created, listenAddr)
@@ -202,12 +205,50 @@ func runServe(args []string) error {
 	}
 }
 
+type pairJSONOutput struct {
+	OK          bool   `json:"ok"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	Token       string `json:"token"`
+	URI         string `json:"uri"`
+	LANIP       string `json:"lan_ip"`
+	TailscaleIP string `json:"tailscale_ip"`
+	ConfigPath  string `json:"config_path"`
+}
+
+func buildPairJSONOutput(cfg config.Config, resolvedPath string, addrs config.DetectedAddresses, hostLabel string) pairJSONOutput {
+	host := addrs.PreferredHost()
+	lanIP := ""
+	if len(addrs.LANIPs) > 0 {
+		lanIP = addrs.LANIPs[0]
+	}
+	tsIP := ""
+	if len(addrs.TailscaleIPs) > 0 {
+		tsIP = addrs.TailscaleIPs[0]
+	}
+	return pairJSONOutput{
+		OK:          true,
+		Host:        host,
+		Port:        cfg.Port,
+		Token:       cfg.Token,
+		URI:         config.BuildPairURI(host, cfg.Port, cfg.Token, hostLabel),
+		LANIP:       lanIP,
+		TailscaleIP: tsIP,
+		ConfigPath:  resolvedPath,
+	}
+}
+
 func runPair(args []string) error {
+	return runPairTo(args, os.Stdout, config.DetectBestAddresses)
+}
+
+func runPairTo(args []string, w io.Writer, detectAddrs func() config.DetectedAddresses) error {
 	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
 	configPath := fs.String("config", "", "Path to config.json")
 	port := fs.Int("port", 0, "Override port in pairing URI")
 	token := fs.String("token", "", "Override token in pairing URI")
 	label := fs.String("label", "", "Custom label for this host (default hostname)")
+	jsonOut := fs.Bool("json", false, "Emit machine-readable JSON output")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -223,7 +264,7 @@ func runPair(args []string) error {
 		cfg.Token = strings.TrimSpace(*token)
 	}
 
-	addrs := config.DetectBestAddresses()
+	addrs := detectAddrs()
 	hostLabel := strings.TrimSpace(*label)
 	if hostLabel == "" {
 		hostLabel = addrs.Hostname
@@ -232,39 +273,58 @@ func runPair(args []string) error {
 		hostLabel = "herdr-host"
 	}
 
-	fmt.Printf("Config: %s", resolvedPath)
-	if created {
-		fmt.Printf(" (created)")
+	if *jsonOut {
+		return writeJSONLine(w, buildPairJSONOutput(cfg, resolvedPath, addrs, hostLabel))
 	}
-	fmt.Println()
-	fmt.Printf("Port:   %d\n\n", cfg.Port)
+
+	fmt.Fprintf(w, "Config: %s", resolvedPath)
+	if created {
+		fmt.Fprintf(w, " (created)")
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "Port:   %d\n\n", cfg.Port)
 
 	if len(addrs.TailscaleIPs) > 0 {
-		fmt.Println("Tailscale (recommended):")
+		fmt.Fprintln(w, "Tailscale (recommended):")
 		for _, ip := range addrs.TailscaleIPs {
-			fmt.Printf("  %s\n", config.BuildPairURI(ip, cfg.Port, cfg.Token, hostLabel))
+			fmt.Fprintf(w, "  %s\n", config.BuildPairURI(ip, cfg.Port, cfg.Token, hostLabel))
 		}
-		fmt.Println()
+		fmt.Fprintln(w)
 	}
 	if len(addrs.LANIPs) > 0 {
-		fmt.Println("LAN:")
+		fmt.Fprintln(w, "LAN:")
 		for _, ip := range addrs.LANIPs {
-			fmt.Printf("  %s\n", config.BuildPairURI(ip, cfg.Port, cfg.Token, hostLabel))
+			fmt.Fprintf(w, "  %s\n", config.BuildPairURI(ip, cfg.Port, cfg.Token, hostLabel))
 		}
-		fmt.Println()
+		fmt.Fprintln(w)
 	}
 	if len(addrs.TailscaleIPs) == 0 && len(addrs.LANIPs) == 0 {
-		fmt.Println("Localhost (no Tailscale or LAN IPv4 detected):")
-		fmt.Printf("  %s\n", config.BuildPairURI("127.0.0.1", cfg.Port, cfg.Token, hostLabel))
+		fmt.Fprintln(w, "Localhost (no Tailscale or LAN IPv4 detected):")
+		fmt.Fprintf(w, "  %s\n", config.BuildPairURI("127.0.0.1", cfg.Port, cfg.Token, hostLabel))
 	}
 	return nil
 }
 
+func statusProbeHost(bind string) string {
+	b := strings.TrimSpace(bind)
+	switch b {
+	case "", "0.0.0.0", "::", "[::]":
+		return "127.0.0.1"
+	default:
+		return strings.TrimSuffix(strings.TrimPrefix(b, "["), "]")
+	}
+}
+
 func runStatus(args []string) error {
+	return runStatusTo(args, os.Stdout)
+}
+
+func runStatusTo(args []string, w io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	configPath := fs.String("config", "", "Path to config.json")
 	port := fs.Int("port", 0, "Override local relay port")
 	token := fs.String("token", "", "Override Bearer token")
+	jsonOut := fs.Bool("json", false, "Emit machine-readable JSON output")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -280,7 +340,8 @@ func runStatus(args []string) error {
 		cfg.Token = strings.TrimSpace(*token)
 	}
 
-	healthURL := fmt.Sprintf("http://127.0.0.1:%d/health", cfg.Port)
+	probeHost := statusProbeHost(cfg.Bind)
+	healthURL := fmt.Sprintf("http://%s/health", net.JoinHostPort(probeHost, strconv.Itoa(cfg.Port)))
 	req, err := http.NewRequest(http.MethodGet, healthURL, nil)
 	if err != nil {
 		return err
@@ -304,21 +365,181 @@ func runStatus(args []string) error {
 
 	var parsed map[string]any
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		fmt.Println(strings.TrimSpace(string(body)))
-		return nil
+		return fmt.Errorf("invalid status JSON from %s: %w", healthURL, err)
 	}
+
+	authenticated, _ := parsed["authenticated"].(bool)
+	if !authenticated {
+		if *jsonOut {
+			_ = writeJSONLine(w, map[string]any{
+				"ok":            false,
+				"authenticated": false,
+				"url":           healthURL,
+				"error":         "authentication mismatch: relay rejected bearer token",
+				"health":        parsed,
+			})
+		}
+		return fmt.Errorf("authentication mismatch at %s: relay responded with authenticated=%v", healthURL, parsed["authenticated"])
+	}
+
+	if *jsonOut {
+		return writeJSONLine(w, parsed)
+	}
+
 	pretty, err := json.MarshalIndent(parsed, "", "  ")
 	if err != nil {
-		fmt.Println(strings.TrimSpace(string(body)))
+		fmt.Fprintln(w, strings.TrimSpace(string(body)))
 		return nil
 	}
-	fmt.Printf("Relay status (%s):\n%s\n", healthURL, string(pretty))
+	fmt.Fprintf(w, "Relay status (%s):\n%s\n", healthURL, string(pretty))
+	return nil
+}
+
+type installServiceResult struct {
+	OK          bool   `json:"ok"`
+	Platform    string `json:"platform"`
+	ServicePath string `json:"service_path"`
+	Started     bool   `json:"started"`
+	StartError  string `json:"start_error"`
+}
+
+func ensureLogFile0600(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func buildLaunchAgentPlist(home, exePath, cfgPath, outLog, errLog string) string {
+	pathEnv := strings.Join([]string{
+		filepath.Join(home, ".antigravity", "bin"),
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, ".cargo", "bin"),
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+	}, ":")
+
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>%s</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>serve</string>
+    <string>--config</string>
+    <string>%s</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>%s</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>%s</string>
+  <key>StandardErrorPath</key>
+  <string>%s</string>
+</dict>
+</plist>
+`, xmlEscape(launchAgentLabel), xmlEscape(exePath), xmlEscape(cfgPath), xmlEscape(pathEnv), xmlEscape(outLog), xmlEscape(errLog))
+}
+
+func systemdEscapeQuoted(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	s = strings.ReplaceAll(s, "%", "%%")
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return s
+}
+
+func buildSystemdUnit(home, exePath, cfgPath string) string {
+	pathEnv := strings.Join([]string{
+		filepath.Join(home, ".antigravity", "bin"),
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, ".cargo", "bin"),
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+	}, ":")
+
+	return fmt.Sprintf(`[Unit]
+Description=Molly Herdr Relay Daemon
+After=network.target
+
+[Service]
+Type=simple
+ExecStart="%s" serve --config "%s"
+Environment="PATH=%s"
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+`, systemdEscapeQuoted(exePath), systemdEscapeQuoted(cfgPath), systemdEscapeQuoted(pathEnv))
+}
+
+func activateLaunchAgent(plistPath string) error {
+	uid := os.Getuid()
+	domainTarget := fmt.Sprintf("gui/%d", uid)
+	serviceTarget := fmt.Sprintf("gui/%d/%s", uid, launchAgentLabel)
+
+	// 1) Best-effort bootout if already loaded.
+	_, _ = exec.Command("launchctl", "bootout", serviceTarget).CombinedOutput()
+
+	// 2) Bootstrap the LaunchAgent into the user's GUI domain.
+	if out, err := exec.Command("launchctl", "bootstrap", domainTarget, plistPath).CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("launchctl bootstrap %s %s: %w (%s)", domainTarget, plistPath, err, msg)
+		}
+		return fmt.Errorf("launchctl bootstrap %s %s: %w", domainTarget, plistPath, err)
+	}
+
+	// 3) Best-effort kickstart to start/restart immediately.
+	_, _ = exec.Command("launchctl", "kickstart", "-k", serviceTarget).CombinedOutput()
+	return nil
+}
+
+func activateSystemdUserUnit(unitName string) error {
+	if out, err := exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("systemctl --user daemon-reload: %w (%s)", err, msg)
+		}
+		return fmt.Errorf("systemctl --user daemon-reload: %w", err)
+	}
+	if out, err := exec.Command("systemctl", "--user", "enable", "--now", unitName).CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("systemctl --user enable --now %s: %w (%s)", unitName, err, msg)
+		}
+		return fmt.Errorf("systemctl --user enable --now %s: %w", unitName, err)
+	}
 	return nil
 }
 
 func runInstallService(args []string) error {
 	fs := flag.NewFlagSet("install-service", flag.ContinueOnError)
 	configPath := fs.String("config", "", "Path to config.json")
+	jsonOut := fs.Bool("json", false, "Emit machine-readable JSON output")
+	noStart := fs.Bool("no-start", false, "Write service unit without activating or starting it")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -354,53 +575,54 @@ func runInstallService(args []string) error {
 		plistPath := filepath.Join(agentsDir, launchAgentLabel+".plist")
 		outLog := filepath.Join(logsDir, "herdr-molly-relay.log")
 		errLog := filepath.Join(logsDir, "herdr-molly-relay.err.log")
-		pathEnv := strings.Join([]string{
-			filepath.Join(home, ".local", "bin"),
-			filepath.Join(home, ".cargo", "bin"),
-			"/opt/homebrew/bin",
-			"/usr/local/bin",
-			"/usr/bin",
-			"/bin",
-		}, ":")
 
-		plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>%s</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>%s</string>
-    <string>serve</string>
-    <string>--config</string>
-    <string>%s</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key>
-    <string>%s</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>%s</string>
-  <key>StandardErrorPath</key>
-  <string>%s</string>
-</dict>
-</plist>
-`, xmlEscape(launchAgentLabel), xmlEscape(exePath), xmlEscape(resolvedCfgPath), xmlEscape(pathEnv), xmlEscape(outLog), xmlEscape(errLog))
+		if err := ensureLogFile0600(outLog); err != nil {
+			return fmt.Errorf("prepare log file %s: %w", outLog, err)
+		}
+		if err := ensureLogFile0600(errLog); err != nil {
+			return fmt.Errorf("prepare error log file %s: %w", errLog, err)
+		}
 
+		plist := buildLaunchAgentPlist(home, exePath, resolvedCfgPath, outLog, errLog)
 		if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
 			return fmt.Errorf("write plist %s: %w", plistPath, err)
 		}
+
+		started := false
+		var startErr error
+		if !*noStart {
+			startErr = activateLaunchAgent(plistPath)
+			started = startErr == nil
+		}
+
+		if *jsonOut {
+			res := installServiceResult{
+				OK:          true,
+				Platform:    runtime.GOOS,
+				ServicePath: plistPath,
+				Started:     started,
+			}
+			if startErr != nil {
+				res.StartError = startErr.Error()
+			}
+			return writeJSONLine(os.Stdout, res)
+		}
+
 		fmt.Printf("Installed macOS LaunchAgent: %s\n", plistPath)
-		fmt.Printf("Logs: %s\n\n", outLog)
-		fmt.Println("Run to start now and enable on login:")
-		fmt.Printf("  launchctl unload %q 2>/dev/null || true\n", plistPath)
-		fmt.Printf("  launchctl load -w %q\n", plistPath)
+		fmt.Printf("Logs: %s\n", outLog)
+		if *noStart {
+			uid := os.Getuid()
+			fmt.Println("\nService not started (--no-start). Run to activate:")
+			fmt.Printf("  launchctl bootout gui/%d/%s 2>/dev/null || true\n", uid, launchAgentLabel)
+			fmt.Printf("  launchctl bootstrap gui/%d %q\n", uid, plistPath)
+			fmt.Printf("  launchctl kickstart -k gui/%d/%s\n", uid, launchAgentLabel)
+			return nil
+		}
+		if startErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to activate LaunchAgent: %v\n", startErr)
+			return startErr
+		}
+		fmt.Println("Activated and started LaunchAgent via launchctl.")
 		return nil
 
 	case "linux":
@@ -409,35 +631,43 @@ func runInstallService(args []string) error {
 			return fmt.Errorf("create systemd user dir: %w", err)
 		}
 		unitPath := filepath.Join(unitDir, systemdUnitName)
-		pathEnv := strings.Join([]string{
-			filepath.Join(home, ".local", "bin"),
-			filepath.Join(home, ".cargo", "bin"),
-			"/usr/local/bin",
-			"/usr/bin",
-			"/bin",
-		}, ":")
-
-		unit := fmt.Sprintf(`[Unit]
-Description=Molly Herdr Relay Daemon
-After=network-online.target
-
-[Service]
-Type=simple
-ExecStart=%q serve --config %q
-Environment=PATH=%s
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=default.target
-`, exePath, resolvedCfgPath, pathEnv)
+		unit := buildSystemdUnit(home, exePath, resolvedCfgPath)
 
 		if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
 			return fmt.Errorf("write systemd unit %s: %w", unitPath, err)
 		}
-		fmt.Printf("Installed Linux systemd user unit: %s\n\n", unitPath)
-		fmt.Println("Run to start now and enable on login:")
-		fmt.Printf("  systemctl --user daemon-reload && systemctl --user enable --now %s\n", systemdUnitName)
+
+		started := false
+		var startErr error
+		if !*noStart {
+			startErr = activateSystemdUserUnit(systemdUnitName)
+			started = startErr == nil
+		}
+
+		if *jsonOut {
+			res := installServiceResult{
+				OK:          true,
+				Platform:    runtime.GOOS,
+				ServicePath: unitPath,
+				Started:     started,
+			}
+			if startErr != nil {
+				res.StartError = startErr.Error()
+			}
+			return writeJSONLine(os.Stdout, res)
+		}
+
+		fmt.Printf("Installed Linux systemd user unit: %s\n", unitPath)
+		if *noStart {
+			fmt.Println("\nService not started (--no-start). Run to activate:")
+			fmt.Printf("  systemctl --user daemon-reload && systemctl --user enable --now %s\n", systemdUnitName)
+			return nil
+		}
+		if startErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to activate systemd user unit: %v\n", startErr)
+			return startErr
+		}
+		fmt.Println("Enabled and started systemd user unit via systemctl.")
 		return nil
 
 	default:
@@ -446,40 +676,46 @@ WantedBy=default.target
 }
 
 func printStartupBanner(cfg config.Config, cfgPath string, created bool, listenAddr string) {
-	addrs := config.DetectBestAddresses()
-	label := addrs.Hostname
-	if label == "" {
-		label = "herdr-host"
-	}
+	writeStartupBanner(os.Stdout, cfg, cfgPath, created, listenAddr, config.DetectBestAddresses())
+}
 
-	fmt.Printf("herdr-molly-relay %s (protocol %d)\n", protocol.RelayVersion, protocol.RelayProtocol)
+func writeStartupBanner(w io.Writer, cfg config.Config, cfgPath string, created bool, listenAddr string, addrs config.DetectedAddresses) {
+	fmt.Fprintf(w, "herdr-molly-relay %s (protocol %d)\n", protocol.RelayVersion, protocol.RelayProtocol)
 	if created {
-		fmt.Printf("Config:    %s (generated with new 32-byte token)\n", cfgPath)
+		fmt.Fprintf(w, "Config:    %s (generated with new 32-byte token)\n", cfgPath)
 	} else {
-		fmt.Printf("Config:    %s\n", cfgPath)
+		fmt.Fprintf(w, "Config:    %s\n", cfgPath)
 	}
-	fmt.Printf("Listening: http://%s (ws: /v1/ws, health: /health)\n", listenAddr)
-	fmt.Printf("Socket:    %s\n", cfg.SocketPath)
+	fmt.Fprintf(w, "Listening: http://%s (ws: /v1/ws, health: /health)\n", listenAddr)
+	fmt.Fprintf(w, "Socket:    %s\n", cfg.SocketPath)
+	fmt.Fprintf(w, "Token:     %s\n", config.MaskToken(cfg.Token))
+	fmt.Fprintf(w, "Hint:      Run \"herdr-molly-relay pair\" to display the full pairing URI & token\n")
 
 	if len(addrs.TailscaleIPs) > 0 {
-		fmt.Println("\nTailscale endpoints:")
+		fmt.Fprintln(w, "\nTailscale endpoints:")
 		for _, ip := range addrs.TailscaleIPs {
-			fmt.Printf("  http://%s:%d\n", ip, cfg.Port)
-			fmt.Printf("  Pair URI: %s\n", config.BuildPairURI(ip, cfg.Port, cfg.Token, label))
+			fmt.Fprintf(w, "  http://%s:%d\n", ip, cfg.Port)
 		}
 	}
 	if len(addrs.LANIPs) > 0 {
-		fmt.Println("\nLAN endpoints:")
+		fmt.Fprintln(w, "\nLAN endpoints:")
 		for _, ip := range addrs.LANIPs {
-			fmt.Printf("  http://%s:%d\n", ip, cfg.Port)
-			fmt.Printf("  Pair URI: %s\n", config.BuildPairURI(ip, cfg.Port, cfg.Token, label))
+			fmt.Fprintf(w, "  http://%s:%d\n", ip, cfg.Port)
 		}
 	}
 	if len(addrs.TailscaleIPs) == 0 && len(addrs.LANIPs) == 0 {
-		fmt.Printf("\nLocal endpoint:\n  http://127.0.0.1:%d\n", cfg.Port)
-		fmt.Printf("  Pair URI: %s\n", config.BuildPairURI("127.0.0.1", cfg.Port, cfg.Token, label))
+		fmt.Fprintf(w, "\nLocal endpoint:\n  http://127.0.0.1:%d\n", cfg.Port)
 	}
-	fmt.Println()
+	fmt.Fprintln(w)
+}
+
+func writeJSONLine(w io.Writer, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(w, string(data))
+	return err
 }
 
 func flagWasSet(fs *flag.FlagSet, name string) bool {
@@ -531,6 +767,9 @@ type hostAdapter struct {
 }
 
 func (a *hostAdapter) HomeDir() string                          { return a.svc.HomeDir() }
+func (a *hostAdapter) ResolveAllowedPath(p string) (string, error) {
+	return a.svc.ResolveAllowedPath(p)
+}
 func (a *hostAdapter) Stat(p string) (any, error)               { return a.svc.Stat(p) }
 func (a *hostAdapter) ListDir(p string) (any, error)            { return a.svc.ListDir(p) }
 func (a *hostAdapter) ReadChunk(p string, off int64, max int, align bool) (any, error) {
@@ -569,6 +808,9 @@ type ptyAdapter struct {
 
 func (a *ptyAdapter) Open(ctx context.Context, sid, paneID string, cols, rows int, takeover bool, onFrame func(protocol.Envelope)) error {
 	return a.mgr.Open(ctx, sid, paneID, cols, rows, takeover, pty.FrameCallback(onFrame))
+}
+func (a *ptyAdapter) OpenWithSession(ctx context.Context, sid, paneID string, cols, rows int, takeover bool, session string, onFrame func(protocol.Envelope)) error {
+	return a.mgr.OpenWithSession(ctx, sid, paneID, cols, rows, takeover, session, pty.FrameCallback(onFrame))
 }
 func (a *ptyAdapter) SendInput(sid, data string) error      { return a.mgr.SendInput(sid, data) }
 func (a *ptyAdapter) SendKeys(sid string, keys []string) error { return a.mgr.SendKeys(sid, keys) }

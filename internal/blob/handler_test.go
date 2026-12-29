@@ -275,3 +275,92 @@ func TestMethodGuards(t *testing.T) {
 		t.Fatalf("read POST status=%d want 405", recRead.Code)
 	}
 }
+
+func TestUploadRootSymlinkRejectedAndCreated0700(t *testing.T) {
+	base := t.TempDir()
+
+	// 1. Symlink uploadRoot must be rejected before any write occurs.
+	realTarget := filepath.Join(base, "real-target")
+	if err := os.MkdirAll(realTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symRoot := filepath.Join(base, "sym-uploads")
+	if err := os.Symlink(realTarget, symRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	hSym := NewHandler(symRoot, 1024*1024, rootConfinedResolver(symRoot))
+	req := httptest.NewRequest(http.MethodPost, "/v1/blobs/upload?pane_id=p1&name=a.txt", strings.NewReader("payload"))
+	rec := httptest.NewRecorder()
+	hSym.HandleUpload(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("symlink uploadRoot status=%d want 403; body=%s", rec.Code, rec.Body.String())
+	}
+	entries, err := os.ReadDir(realTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected no files written through symlink uploadRoot, found %d", len(entries))
+	}
+
+	// 2. Non-existent uploadRoot is created with 0700 permissions.
+	freshRoot := filepath.Join(base, "fresh-uploads")
+	hFresh := NewHandler(freshRoot, 1024*1024, rootConfinedResolver(freshRoot))
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/blobs/upload?pane_id=p1&name=ok.txt", strings.NewReader("ok"))
+	rec2 := httptest.NewRecorder()
+	hFresh.HandleUpload(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("fresh uploadRoot status=%d want 200; body=%s", rec2.Code, rec2.Body.String())
+	}
+	rootInfo, err := os.Lstat(freshRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := rootInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("fresh uploadRoot perm=%#o want 0700", perm)
+	}
+	paneInfo, err := os.Lstat(filepath.Join(freshRoot, "p1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := paneInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("paneDir perm=%#o want 0700", perm)
+	}
+}
+
+func TestDeadlinesAppliedViaResponseController(t *testing.T) {
+	root := t.TempDir()
+	h := NewHandler(root, 1024*1024, rootConfinedResolver(root))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/blobs/upload", h.HandleUpload)
+	mux.HandleFunc("/v1/blobs/read", h.HandleRead)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Exercise HandleUpload and HandleRead over a real net.Conn where ResponseController sets deadlines.
+	upResp, err := srv.Client().Post(srv.URL+"/v1/blobs/upload?pane_id=net1&name=test.txt", "application/octet-stream", strings.NewReader("hello-net"))
+	if err != nil {
+		t.Fatalf("POST upload failed: %v", err)
+	}
+	defer upResp.Body.Close()
+	if upResp.StatusCode != http.StatusOK {
+		t.Fatalf("upload status=%d want 200", upResp.StatusCode)
+	}
+	var parsed struct {
+		RemotePath string `json:"remote_path"`
+	}
+	if err := json.NewDecoder(upResp.Body).Decode(&parsed); err != nil {
+		t.Fatalf("decode upload response: %v", err)
+	}
+
+	readResp, err := srv.Client().Get(srv.URL + "/v1/blobs/read?path=" + url.QueryEscape(parsed.RemotePath))
+	if err != nil {
+		t.Fatalf("GET read failed: %v", err)
+	}
+	defer readResp.Body.Close()
+	if readResp.StatusCode != http.StatusOK {
+		t.Fatalf("read status=%d want 200", readResp.StatusCode)
+	}
+}

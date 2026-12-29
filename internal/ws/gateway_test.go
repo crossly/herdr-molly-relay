@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,9 +24,20 @@ import (
 	"github.com/mollystudio/herdr-molly-relay/internal/protocol"
 )
 
+type fakeCodedError struct {
+	code string
+	msg  string
+}
+
+func (e *fakeCodedError) Error() string        { return e.msg }
+func (e *fakeCodedError) ErrorCode() string    { return e.code }
+func (e *fakeCodedError) ErrorMessage() string { return e.msg }
+
 type fakeHerdr struct {
 	pingInfo  HerdrPingInfo
 	callCount atomic.Int32
+	mu        sync.Mutex
+	callErr   error
 	lastCall  struct {
 		mu      sync.Mutex
 		method  string
@@ -38,6 +51,12 @@ func (f *fakeHerdr) Ping(_ context.Context) (HerdrPingInfo, error) {
 }
 
 func (f *fakeHerdr) Call(_ context.Context, method string, params json.RawMessage, session string) (json.RawMessage, error) {
+	f.mu.Lock()
+	err := f.callErr
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	n := f.callCount.Add(1)
 	f.lastCall.mu.Lock()
 	f.lastCall.method = method
@@ -62,7 +81,14 @@ type fakeHost struct {
 	home string
 }
 
-func (f *fakeHost) HomeDir() string                                     { return f.home }
+func (f *fakeHost) HomeDir() string { return f.home }
+func (f *fakeHost) ResolveAllowedPath(p string) (string, error) {
+	cleaned := filepath.Clean(p)
+	if strings.HasPrefix(cleaned, f.home) || strings.HasPrefix(cleaned, "/tmp/herdr-uploads") {
+		return cleaned, nil
+	}
+	return "", fmt.Errorf("path %q is outside allowed roots", p)
+}
 func (f *fakeHost) Stat(p string) (any, error)                          { return map[string]any{"path": p, "exists": true}, nil }
 func (f *fakeHost) ListDir(p string) (any, error)                       { return map[string]any{"path": p, "entries": []string{"a.txt"}}, nil }
 func (f *fakeHost) ReadChunk(p string, off int64, max int, align bool) (any, error) {
@@ -122,6 +148,8 @@ func (w *fakeWatcher) Unwatch(paneID string) {
 type fakePty struct {
 	mu          sync.Mutex
 	openCalls   int
+	openedSIDs  []string
+	sessions    map[string]string
 	closedSIDs  []string
 	closeAllCnt int
 	inputs      []string
@@ -129,15 +157,34 @@ type fakePty struct {
 	resizes     [][2]int
 	scrolls     []string
 	onFrames    map[string]func(protocol.Envelope)
+	openHook    func(ctx context.Context, sid string)
 }
 
 func newFakePty() *fakePty {
-	return &fakePty{onFrames: make(map[string]func(protocol.Envelope))}
+	return &fakePty{
+		sessions: make(map[string]string),
+		onFrames: make(map[string]func(protocol.Envelope)),
+	}
 }
 
-func (p *fakePty) Open(_ context.Context, sid, paneID string, cols, rows int, takeover bool, onFrame func(protocol.Envelope)) error {
+func (p *fakePty) Open(ctx context.Context, sid, paneID string, cols, rows int, takeover bool, onFrame func(protocol.Envelope)) error {
+	return p.OpenWithSession(ctx, sid, paneID, cols, rows, takeover, "", onFrame)
+}
+
+func (p *fakePty) OpenWithSession(ctx context.Context, sid, paneID string, cols, rows int, takeover bool, session string, onFrame func(protocol.Envelope)) error {
+	p.mu.Lock()
+	hook := p.openHook
+	p.mu.Unlock()
+	if hook != nil {
+		hook(ctx, sid)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	p.mu.Lock()
 	p.openCalls++
+	p.openedSIDs = append(p.openedSIDs, sid)
+	p.sessions[sid] = session
 	p.onFrames[sid] = onFrame
 	p.mu.Unlock()
 	if onFrame != nil {
@@ -155,6 +202,9 @@ func (p *fakePty) Open(_ context.Context, sid, paneID string, cols, rows int, ta
 func (p *fakePty) SendInput(sid, data string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if _, ok := p.onFrames[sid]; !ok {
+		return errors.New("pty session not found: " + sid)
+	}
 	p.inputs = append(p.inputs, sid+":"+data)
 	return nil
 }
@@ -471,47 +521,60 @@ func TestBroadcastAndResumeReplayWithGap(t *testing.T) {
 		t.Fatalf("unexpected live evt 2: %+v", e2)
 	}
 
-	// Connect client 2 and resume from seq1 -> should replay seq2 with gap=false.
+	// Connect client 2 and resume from seq1 -> should return inline events=[seq2] with gap=false (no out-of-band evt frames).
 	c2 := dialWS(t, wsURL, "secret-test-token-123")
 	params, _ := json.Marshal(map[string]any{"last_seq": seq1})
 	sendEnv(t, c2, protocol.Envelope{T: "req", ID: "r1", Method: "relay.resume", Params: params})
 
-	replayed := readEnv(t, c2)
-	if replayed.T != "evt" || replayed.Seq != seq2 {
-		t.Fatalf("expected replayed seq %d, got %+v", seq2, replayed)
-	}
 	res := readEnv(t, c2)
 	if res.T != "res" || res.ID != "r1" || res.OK == nil || !*res.OK {
-		t.Fatalf("unexpected resume response: %+v", res)
+		t.Fatalf("expected direct inline res for relay.resume (no out-of-band evt), got %+v", res)
 	}
 	var resBody struct {
-		Replayed  int    `json:"replayed"`
-		Gap       bool   `json:"gap"`
-		LatestSeq uint64 `json:"latest_seq"`
+		Events    []protocol.Envelope `json:"events"`
+		Replayed  int                 `json:"replayed"`
+		Gap       bool                `json:"gap"`
+		LatestSeq uint64              `json:"latest_seq"`
 	}
-	_ = json.Unmarshal(res.Result, &resBody)
-	if resBody.Replayed != 1 || resBody.Gap || resBody.LatestSeq != seq2 {
+	if err := json.Unmarshal(res.Result, &resBody); err != nil {
+		t.Fatalf("unmarshal resume result: %v", err)
+	}
+	if resBody.Replayed != 1 || resBody.Gap || resBody.LatestSeq != seq2 || len(resBody.Events) != 1 {
 		t.Fatalf("unexpected resume stats: %+v", resBody)
+	}
+	if resBody.Events[0].T != "evt" || resBody.Events[0].Seq != seq2 || resBody.Events[0].Event != "transcript.delta" {
+		t.Fatalf("unexpected inline replayed event: %+v", resBody.Events[0])
 	}
 
 	// Overflow ring (capacity=4) by broadcasting 5 more events -> seq 3..7.
 	for i := 3; i <= 7; i++ {
 		gw.BroadcastEvent("tick", map[string]any{"i": i})
 	}
-	// New client resuming from seq 1 must observe gap=true and 4 replayed events (seq 4..7).
+	// New client resuming from seq 1 must observe gap=true and 4 inline replayed events (seq 4..7).
 	c3 := dialWS(t, wsURL, "secret-test-token-123")
 	params3, _ := json.Marshal(map[string]any{"last_seq": 1})
 	sendEnv(t, c3, protocol.Envelope{T: "req", ID: "r2", Method: "relay.resume", Params: params3})
-	for expectedSeq := uint64(4); expectedSeq <= 7; expectedSeq++ {
-		ev := readEnv(t, c3)
-		if ev.T != "evt" || ev.Seq != expectedSeq {
-			t.Fatalf("expected seq %d, got %+v", expectedSeq, ev)
-		}
-	}
 	res2 := readEnv(t, c3)
-	_ = json.Unmarshal(res2.Result, &resBody)
-	if !resBody.Gap || resBody.Replayed != 4 || resBody.LatestSeq != 7 {
-		t.Fatalf("expected gap=true replayed=4 latest=7, got %+v", resBody)
+	if res2.T != "res" || res2.ID != "r2" || res2.OK == nil || !*res2.OK {
+		t.Fatalf("expected inline res for gap resume, got %+v", res2)
+	}
+	resBody = struct {
+		Events    []protocol.Envelope `json:"events"`
+		Replayed  int                 `json:"replayed"`
+		Gap       bool                `json:"gap"`
+		LatestSeq uint64              `json:"latest_seq"`
+	}{}
+	if err := json.Unmarshal(res2.Result, &resBody); err != nil {
+		t.Fatalf("unmarshal gap resume result: %v", err)
+	}
+	if !resBody.Gap || resBody.Replayed != 4 || resBody.LatestSeq != 7 || len(resBody.Events) != 4 {
+		t.Fatalf("expected gap=true replayed=4 latest=7 len(events)=4, got %+v", resBody)
+	}
+	for i, expectedSeq := uint64(0), uint64(4); expectedSeq <= 7; i, expectedSeq = i+1, expectedSeq+1 {
+		ev := resBody.Events[i]
+		if ev.T != "evt" || ev.Seq != expectedSeq {
+			t.Fatalf("expected inline event seq %d, got %+v", expectedSeq, ev)
+		}
 	}
 }
 
@@ -530,12 +593,15 @@ func TestPtyDispatchStreamBackpressureAndCleanup(t *testing.T) {
 		Rows:     40,
 		Takeover: true,
 	})
-	// Expect pty.status(live=true) and res(id=open1)
+	// Expect pty.status(live=true) with client SID "s1" and res(id=open1)
 	seenStatus := false
 	seenRes := false
 	for i := 0; i < 2; i++ {
 		f := readEnv(t, conn)
 		if f.T == "pty.status" && f.Live != nil && *f.Live {
+			if f.SID != "s1" {
+				t.Fatalf("expected rewritten client SID 's1', got %q", f.SID)
+			}
 			seenStatus = true
 		} else if f.T == "res" && f.ID == "open1" && f.OK != nil && *f.OK {
 			seenRes = true
@@ -572,17 +638,24 @@ func TestPtyDispatchStreamBackpressureAndCleanup(t *testing.T) {
 		t.Fatalf("pty.scroll failed: %+v", r)
 	}
 
-	// Emit a stream frame from PTY and verify delivery
+	// Emit a stream frame from PTY (keyed by internalSID) and verify rewritten SID delivery
 	pty.mu.Lock()
-	cb := pty.onFrames["s1"]
+	var internalSID string
+	for k := range pty.onFrames {
+		internalSID = k
+	}
+	cb := pty.onFrames[internalSID]
 	pty.mu.Unlock()
-	cb(protocol.Envelope{T: "pty.frame", SID: "s1", PaneID: "pane-9", Enc: "ansi_b64", Data: "aGk="})
+	if !strings.HasSuffix(internalSID, ":s1") || internalSID == "s1" {
+		t.Fatalf("expected connection-namespaced internal SID, got %q", internalSID)
+	}
+	cb(protocol.Envelope{T: "pty.frame", SID: internalSID, PaneID: "pane-9", Enc: "ansi_b64", Data: "aGk="})
 	frame := readEnv(t, conn)
-	if frame.T != "pty.frame" || frame.Data != "aGk=" {
+	if frame.T != "pty.frame" || frame.Data != "aGk=" || frame.SID != "s1" {
 		t.Fatalf("unexpected pty.frame: %+v", frame)
 	}
 
-	// Close WS without explicit pty.close -> gateway must automatically clean up s1!
+	// Close WS without explicit pty.close -> gateway must automatically clean up internalSID!
 	_ = conn.Close(websocket.StatusNormalClosure, "bye")
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -598,14 +671,14 @@ func TestPtyDispatchStreamBackpressureAndCleanup(t *testing.T) {
 
 	pty.mu.Lock()
 	defer pty.mu.Unlock()
-	if len(pty.inputs) != 1 || pty.inputs[0] != "s1:ls -la\n" {
+	if len(pty.inputs) != 1 || pty.inputs[0] != internalSID+":ls -la\n" {
 		t.Fatalf("unexpected pty inputs: %#v", pty.inputs)
 	}
 	if len(pty.keys) != 1 || len(pty.resizes) != 1 || len(pty.scrolls) != 1 {
 		t.Fatalf("unexpected pty control calls: keys=%v resizes=%v scrolls=%v", pty.keys, pty.resizes, pty.scrolls)
 	}
-	if len(pty.closedSIDs) != 1 || pty.closedSIDs[0] != "s1" {
-		t.Fatalf("expected s1 to be cleaned up on disconnect, got %#v", pty.closedSIDs)
+	if len(pty.closedSIDs) != 1 || pty.closedSIDs[0] != internalSID {
+		t.Fatalf("expected %s to be cleaned up on disconnect, got %#v", internalSID, pty.closedSIDs)
 	}
 }
 
@@ -668,5 +741,390 @@ func TestConfigLoadCreateAndPairURI(t *testing.T) {
 	addrs := config.DetectBestAddresses()
 	if addrs.PreferredHost() == "" {
 		t.Fatalf("expected non-empty preferred host")
+	}
+}
+
+func TestFsWatchPathValidationRefcountAndAutoUnwatch(t *testing.T) {
+	gw, srv, _, watcher, _, _ := newTestGateway(t, false, 64)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/ws"
+
+	c1 := dialWS(t, wsURL, "secret-test-token-123")
+	c2 := dialWS(t, wsURL, "secret-test-token-123")
+
+	// 1. Disallowed path must be rejected with "forbidden" and never reach watcher.
+	badParams, _ := json.Marshal(map[string]any{"pane_id": "p-bad", "path": "/etc/passwd"})
+	sendEnv(t, c1, protocol.Envelope{T: "req", ID: "w-bad", Method: "fs.watch", Params: badParams})
+	resp := readEnv(t, c1)
+	if resp.OK == nil || *resp.OK || resp.Code != "forbidden" {
+		t.Fatalf("expected forbidden for /etc/passwd watch, got %+v", resp)
+	}
+	watcher.mu.Lock()
+	if _, ok := watcher.watched["p-bad"]; ok {
+		watcher.mu.Unlock()
+		t.Fatalf("watcher must not watch disallowed path")
+	}
+	watcher.mu.Unlock()
+
+	// 2. Both clients watch the same pane -> closing c1 must NOT unwatch until c2 disconnects.
+	goodParams, _ := json.Marshal(map[string]any{"pane_id": "p-shared", "path": "/Users/test/t.jsonl"})
+	sendEnv(t, c1, protocol.Envelope{T: "req", ID: "w1", Method: "fs.watch", Params: goodParams})
+	if r := readEnv(t, c1); r.OK == nil || !*r.OK {
+		t.Fatalf("c1 watch failed: %+v", r)
+	}
+	sendEnv(t, c2, protocol.Envelope{T: "req", ID: "w2", Method: "fs.watch", Params: goodParams})
+	if r := readEnv(t, c2); r.OK == nil || !*r.OK {
+		t.Fatalf("c2 watch failed: %+v", r)
+	}
+
+	_ = c1.Close(websocket.StatusNormalClosure, "bye c1")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && gw.ClientCount() > 1 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	watcher.mu.Lock()
+	_, stillWatched := watcher.watched["p-shared"]
+	watcher.mu.Unlock()
+	if !stillWatched {
+		t.Fatalf("p-shared must remain watched while c2 is still connected")
+	}
+
+	// 3. Auto-unwatch on pane.closed and wrapped herdr.event pane_closed.
+	pAutoParams, _ := json.Marshal(map[string]any{"pane_id": "p-auto", "path": "/Users/test/a.jsonl"})
+	sendEnv(t, c2, protocol.Envelope{T: "req", ID: "w-auto", Method: "fs.watch", Params: pAutoParams})
+	if r := readEnv(t, c2); r.OK == nil || !*r.OK {
+		t.Fatalf("watch p-auto failed: %+v", r)
+	}
+	pWrapParams, _ := json.Marshal(map[string]any{"pane_id": "p-wrap", "path": "/Users/test/b.jsonl"})
+	sendEnv(t, c2, protocol.Envelope{T: "req", ID: "w-wrap", Method: "fs.watch", Params: pWrapParams})
+	if r := readEnv(t, c2); r.OK == nil || !*r.OK {
+		t.Fatalf("watch p-wrap failed: %+v", r)
+	}
+
+	gw.BroadcastEvent("pane.closed", map[string]any{"pane_id": "p-auto"})
+	gw.BroadcastEvent("herdr.event", map[string]any{"event": map[string]any{"kind": "pane_closed", "pane_id": "p-wrap"}})
+
+	watcher.mu.Lock()
+	_, autoStill := watcher.watched["p-auto"]
+	_, wrapStill := watcher.watched["p-wrap"]
+	watcher.mu.Unlock()
+	if autoStill || wrapStill {
+		t.Fatalf("expected pane.closed / pane_closed to auto-unwatch, got autoStill=%v wrapStill=%v", autoStill, wrapStill)
+	}
+
+	// 4. Closing last client c2 must auto-unwatch p-shared.
+	_ = c2.Close(websocket.StatusNormalClosure, "bye c2")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		watcher.mu.Lock()
+		n := len(watcher.watched)
+		watcher.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	// 5. Per-client watch limit (128 panes) enforced cleanly.
+	c3 := dialWS(t, wsURL, "secret-test-token-123")
+	for i := 0; i < maxWatchedPanesPerClient; i++ {
+		p, _ := json.Marshal(map[string]any{"pane_id": fmt.Sprintf("cap-%d", i), "path": "/Users/test/cap.jsonl"})
+		sendEnv(t, c3, protocol.Envelope{T: "req", ID: fmt.Sprintf("cap-%d", i), Method: "fs.watch", Params: p})
+		if r := readEnv(t, c3); r.OK == nil || !*r.OK {
+			t.Fatalf("watch %d failed unexpectedly: %+v", i, r)
+		}
+	}
+	overParams, _ := json.Marshal(map[string]any{"pane_id": "cap-overflow", "path": "/Users/test/cap.jsonl"})
+	sendEnv(t, c3, protocol.Envelope{T: "req", ID: "cap-over", Method: "fs.watch", Params: overParams})
+	overResp := readEnv(t, c3)
+	if overResp.OK == nil || *overResp.OK || overResp.Code != "watch_limit" {
+		t.Fatalf("expected watch_limit on 129th watch, got %+v", overResp)
+	}
+	_ = c3.Close(websocket.StatusNormalClosure, "bye c3")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		watcher.mu.Lock()
+		n := len(watcher.watched)
+		watcher.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	watcher.mu.Lock()
+	remainingAfterC3 := len(watcher.watched)
+	watcher.mu.Unlock()
+	if remainingAfterC3 != 0 {
+		t.Fatalf("expected all 128 watches cleaned up on c3 disconnect, got %d", remainingAfterC3)
+	}
+}
+
+func TestPtyIsolationAcrossConnectionsAndNonBlockingOpen(t *testing.T) {
+	_, srv, _, _, pty, _ := newTestGateway(t, false, 64)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/ws"
+
+	c1 := dialWS(t, wsURL, "secret-test-token-123")
+	c2 := dialWS(t, wsURL, "secret-test-token-123")
+
+	// Both clients open the exact same client-side sid="pty-1" (with c2 passing a custom session).
+	open1 := `{"t":"pty.open","id":"o1","sid":"pty-1","pane_id":"pane-1","cols":80,"rows":24,"takeover":true}`
+	open2 := `{"t":"pty.open","id":"o2","sid":"pty-1","pane_id":"pane-1","cols":80,"rows":24,"takeover":false,"session":"work"}`
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := c1.Write(ctx, websocket.MessageText, []byte(open1)); err != nil {
+		t.Fatalf("write open1: %v", err)
+	}
+	if err := c2.Write(ctx, websocket.MessageText, []byte(open2)); err != nil {
+		t.Fatalf("write open2: %v", err)
+	}
+
+	// Drain initial pty.status(live=true) + res for both clients
+	for _, conn := range []*websocket.Conn{c1, c2} {
+		for i := 0; i < 2; i++ {
+			f := readEnv(t, conn)
+			if f.T == "pty.status" && f.SID != "pty-1" {
+				t.Fatalf("expected rewritten sid 'pty-1', got %q", f.SID)
+			}
+		}
+	}
+
+	pty.mu.Lock()
+	if len(pty.openedSIDs) != 2 || pty.openedSIDs[0] == pty.openedSIDs[1] {
+		pty.mu.Unlock()
+		t.Fatalf("expected 2 distinct internal SIDs, got %#v", pty.openedSIDs)
+	}
+	var c1Internal, c2Internal string
+	for sid, sess := range pty.sessions {
+		if sess == "work" {
+			c2Internal = sid
+		} else {
+			c1Internal = sid
+		}
+	}
+	pty.mu.Unlock()
+	if c1Internal == "" || c2Internal == "" {
+		t.Fatalf("failed to identify c1/c2 internal SIDs (sessions=%v)", pty.sessions)
+	}
+
+	// Close client 1's pty-1 and disconnect c1 -> must NOT affect client 2's pty-1!
+	sendEnv(t, c1, protocol.Envelope{T: "pty.close", ID: "cl1", SID: "pty-1"})
+	if r := readEnv(t, c1); r.ID != "cl1" || r.OK == nil || !*r.OK {
+		t.Fatalf("c1 pty.close failed: %+v", r)
+	}
+	_ = c1.Close(websocket.StatusNormalClosure, "bye c1")
+
+	// Client 2 must still be able to send input and receive frames on "pty-1".
+	sendEnv(t, c2, protocol.Envelope{T: "pty.in", ID: "in2", SID: "pty-1", Data: "pwd\n"})
+	if r := readEnv(t, c2); r.ID != "in2" || r.OK == nil || !*r.OK {
+		t.Fatalf("c2 pty.in after c1 closed failed: %+v", r)
+	}
+
+	pty.mu.Lock()
+	cb2 := pty.onFrames[c2Internal]
+	pty.mu.Unlock()
+	if cb2 == nil {
+		t.Fatalf("c2 internal PTY %s was unexpectedly closed!", c2Internal)
+	}
+	cb2(protocol.Envelope{T: "pty.frame", SID: c2Internal, PaneID: "pane-1", Enc: "ansi_b64", Data: "b2s="})
+	frame := readEnv(t, c2)
+	if frame.T != "pty.frame" || frame.SID != "pty-1" || frame.Data != "b2s=" {
+		t.Fatalf("unexpected c2 frame: %+v", frame)
+	}
+
+	// Verify slow pty.open does NOT block readLoop for other RPCs on the same WS connection.
+	unblockOpen := make(chan struct{})
+	openStarted := make(chan struct{}, 1)
+	pty.mu.Lock()
+	pty.openHook = func(_ context.Context, _ string) {
+		select {
+		case openStarted <- struct{}{}:
+		default:
+		}
+		<-unblockOpen
+	}
+	pty.mu.Unlock()
+
+	sendEnv(t, c2, protocol.Envelope{T: "pty.open", ID: "slow-open", SID: "pty-slow", PaneID: "pane-2", Cols: 80, Rows: 24})
+	<-openStarted
+
+	// Send relay.hello while pty.open is blocked; it must complete immediately.
+	sendEnv(t, c2, protocol.Envelope{T: "req", ID: "hello-during-open", Method: "relay.hello"})
+	helloResp := readEnv(t, c2)
+	if helloResp.T != "res" || helloResp.ID != "hello-during-open" || helloResp.OK == nil || !*helloResp.OK {
+		t.Fatalf("expected relay.hello to complete while pty.open is blocked, got %+v", helloResp)
+	}
+	close(unblockOpen)
+}
+
+func TestPtyStatusLiveFalseStrictlyAfterQueuedFrames(t *testing.T) {
+	_, srv, _, _, pty, _ := newTestGateway(t, false, 64)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/ws"
+	conn := dialWS(t, wsURL, "secret-test-token-123")
+
+	sendEnv(t, conn, protocol.Envelope{T: "pty.open", ID: "o1", SID: "ord-1", PaneID: "pane-ord", Cols: 80, Rows: 24})
+	for i := 0; i < 2; i++ {
+		_ = readEnv(t, conn)
+	}
+
+	pty.mu.Lock()
+	var internalSID string
+	for k := range pty.onFrames {
+		internalSID = k
+	}
+	cb := pty.onFrames[internalSID]
+	pty.mu.Unlock()
+
+	// Burst 16 pty.frames followed immediately by pty.status(live=false).
+	const numFrames = 16
+	for i := 0; i < numFrames; i++ {
+		cb(protocol.Envelope{
+			T:      "pty.frame",
+			SID:    internalSID,
+			PaneID: "pane-ord",
+			Enc:    "ansi_b64",
+			Data:   base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("frame-%02d", i))),
+		})
+	}
+	cb(protocol.Envelope{
+		T:      "pty.status",
+		SID:    internalSID,
+		PaneID: "pane-ord",
+		Live:   protocol.BoolPtr(false),
+		Reason: "exited",
+	})
+
+	// Every single frame must arrive BEFORE pty.status(live=false).
+	framesSeen := 0
+	for {
+		env := readEnv(t, conn)
+		if env.T == "pty.frame" {
+			if env.SID != "ord-1" {
+				t.Fatalf("expected client SID ord-1, got %q", env.SID)
+			}
+			framesSeen++
+			continue
+		}
+		if env.T == "pty.status" && env.Live != nil && !*env.Live {
+			if framesSeen != numFrames {
+				t.Fatalf("pty.status(live=false) overtook queued frames: saw %d/%d frames before exit status", framesSeen, numFrames)
+			}
+			if env.SID != "ord-1" {
+				t.Fatalf("expected exit status SID ord-1, got %q", env.SID)
+			}
+			break
+		}
+		t.Fatalf("unexpected frame while draining ordered pty stream: %+v", env)
+	}
+}
+
+func TestHerdrRpcPreservesErrorCode(t *testing.T) {
+	_, srv, herdr, _, _, _ := newTestGateway(t, false, 64)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/ws"
+	conn := dialWS(t, wsURL, "secret-test-token-123")
+
+	for _, tc := range []struct {
+		id   string
+		code string
+		msg  string
+	}{
+		{"e1", "-32601", "method not found in herdr"},
+		{"e2", "method_unsupported", "agent.start unsupported"},
+	} {
+		herdr.mu.Lock()
+		herdr.callErr = &fakeCodedError{code: tc.code, msg: tc.msg}
+		herdr.mu.Unlock()
+
+		params, _ := json.Marshal(map[string]any{"method": "agent.start", "params": map[string]any{}})
+		sendEnv(t, conn, protocol.Envelope{T: "req", ID: tc.id, Method: "herdr.rpc", Params: params})
+		resp := readEnv(t, conn)
+		if resp.OK == nil || *resp.OK {
+			t.Fatalf("expected error response for %s, got %+v", tc.code, resp)
+		}
+		if resp.Code != tc.code || resp.Error != tc.msg {
+			t.Fatalf("expected code=%q msg=%q, got code=%q msg=%q", tc.code, tc.msg, resp.Code, resp.Error)
+		}
+	}
+}
+
+func TestWSOriginCheckAndFsReadChunkAliases(t *testing.T) {
+	_, srv, _, _, _, _ := newTestGateway(t, false, 64)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/ws"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Cross-origin browser WS upgrade must be rejected with 403 Forbidden.
+	for _, badOrigin := range []string{"http://evil.example.com", "https://attacker.tld:8443", "null"} {
+		_, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"Authorization": []string{"Bearer secret-test-token-123"},
+				"Origin":        []string{badOrigin},
+			},
+		})
+		if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for Origin=%q, got err=%v resp=%v", badOrigin, err, resp)
+		}
+	}
+
+	// Loopback Origin succeeds.
+	loopConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization": []string{"Bearer secret-test-token-123"},
+			"Origin":        []string{"http://localhost:3000"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected loopback origin to succeed, got %v", err)
+	}
+	_ = loopConn.Close(websocket.StatusNormalClosure, "ok")
+
+	// Empty Origin (native mobile app) succeeds and fs.read_chunk supports offset_bytes & align_to_newline aliases.
+	conn := dialWS(t, wsURL, "secret-test-token-123")
+	params, _ := json.Marshal(map[string]any{
+		"path":             "/Users/test/log.jsonl",
+		"offset_bytes":     4096,
+		"max_bytes":        1024,
+		"align_to_newline": true,
+	})
+	sendEnv(t, conn, protocol.Envelope{T: "req", ID: "rc1", Method: "fs.read_chunk", Params: params})
+	resp := readEnv(t, conn)
+	if resp.OK == nil || !*resp.OK {
+		t.Fatalf("fs.read_chunk alias failed: %+v", resp)
+	}
+	var res struct {
+		Offset int64 `json:"offset"`
+		Max    int   `json:"max"`
+		Align  bool  `json:"align"`
+	}
+	if err := json.Unmarshal(resp.Result, &res); err != nil {
+		t.Fatalf("unmarshal read_chunk result: %v", err)
+	}
+	if res.Offset != 4096 || res.Max != 1024 || !res.Align {
+		t.Fatalf("expected offset=4096 max=1024 align=true, got %+v", res)
+	}
+
+	// Unit-test checkWSOrigin edge cases (same-host LAN/Tailscale, IPv6 loopback, default HTTPS port, evil cross-site).
+	originCases := []struct {
+		origin string
+		host   string
+		allow  bool
+	}{
+		{"", "100.64.1.2:18735", true},
+		{"http://100.64.1.2:18735", "100.64.1.2:18735", true},
+		{"https://relay.example.com", "relay.example.com:443", true},
+		{"http://[::1]:5173", "100.64.1.2:18735", true},
+		{"http://127.0.0.1:8080", "100.64.1.2:18735", true},
+		{"http://evil.com", "100.64.1.2:18735", false},
+		{"http://100.64.1.2:9999", "100.64.1.2:18735", false},
+		{"file://localhost", "127.0.0.1:18735", false},
+		{"null", "127.0.0.1:18735", false},
+	}
+	for _, tc := range originCases {
+		req := httptest.NewRequest(http.MethodGet, "/v1/ws", nil)
+		req.Host = tc.host
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if got := checkWSOrigin(req); got != tc.allow {
+			t.Fatalf("checkWSOrigin(origin=%q, host=%q) = %v, want %v", tc.origin, tc.host, got, tc.allow)
+		}
 	}
 }

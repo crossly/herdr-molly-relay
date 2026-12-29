@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -142,13 +144,10 @@ var defaultProjectRelRoots = []string{
 }
 
 var (
-	reBranchAB          = regexp.MustCompile(`\+(\d+)\s+-(\d+)`)
-	reDangerousCmd      = regexp.MustCompile(`(?i)(^|[;&|(\s])(/usr/local/bin/|/usr/sbin/|/usr/bin/|/sbin/|/bin/)?(rm|sudo|su|dd|mkfs(\.[a-z0-9_]+)?|shutdown|reboot|halt|poweroff|curl|wget|kill|killall|pkill|chmod|chown|chgrp|mv|eval|exec|nc|ncat|ssh|scp|rsync|ftp|shred|truncate|unlink|tee|bash|zsh)(\s|$|[;&|)])`)
-	reDangerousRedirect = regexp.MustCompile(`(^|[^0-9])>>?\s*/`)
-	reAgyModels         = regexp.MustCompile(`^agy\s+models(\s+2>/dev/null)?$`)
-	reSafePipeTarget    = regexp.MustCompile(`^(sort(\s+-[a-zA-Z0-9]+)*|head(\s+(-n\s+)?-?\d+)?|tail(\s+(-n\s+)?-?\d+)?|wc(\s+-[lwc]+)?)$`)
-	reFindDangerFlag    = regexp.MustCompile(`(^|\s)-(exec|execdir|delete|ok|okdir|fprint|fprintf|fls)(\s|$)`)
-	reSQLReadOnlyStart  = regexp.MustCompile(`(?i)^(select|with|explain|pragma)\b`)
+	reBranchAB     = regexp.MustCompile(`\+(\d+)\s+-(\d+)`)
+	reDangerousCmd = regexp.MustCompile(`(?i)(^|[;&|(\s])(/usr/local/bin/|/usr/sbin/|/usr/bin/|/sbin/|/bin/)?(rm|sudo|su|dd|mkfs(\.[a-z0-9_]+)?|shutdown|reboot|halt|poweroff|curl|wget|kill|killall|pkill|chmod|chown|chgrp|mv|eval|exec|nc|ncat|ssh|scp|rsync|ftp|shred|truncate|unlink|tee|bash|zsh)(\s|$|[;&|)])`)
+	reAgyModels    = regexp.MustCompile(`^agy\s+models(\s+2>/dev/null)?$`)
+	reXdgProbe     = regexp.MustCompile(`^if\s+\[\s+-n\s+"\$XDG_DATA_HOME"\s+\]\s+&&\s+\[\s+-f\s+"\$XDG_DATA_HOME/([^"$` + "`" + `;|&<>\\]+)"\s+\];\s+then\s+echo\s+"\$XDG_DATA_HOME/([^"$` + "`" + `;|&<>\\]+)";\s+fi$`)
 )
 
 // Service provides sandboxed local host filesystem, Git, SQLite, and allowlisted read-only command operations.
@@ -216,6 +215,7 @@ type GitCommitInfo struct {
 type GitStatusResult struct {
 	IsRepo    bool            `json:"is_repo"`
 	Branch    string          `json:"branch"`
+	Upstream  string          `json:"upstream"`
 	Ahead     int             `json:"ahead"`
 	Behind    int             `json:"behind"`
 	Staged    []string        `json:"staged"`
@@ -241,27 +241,85 @@ type WorkspaceIconProbe struct {
 	SkipTextSvg bool   `json:"skip_text_svg"`
 }
 
-// NewService constructs a host Service sandboxed to homeDir and /tmp/herdr-uploads.
-func NewService(homeDir string) *Service {
+func currentUserHomeDir() (string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	return u.HomeDir, nil
+}
+
+// NewService constructs a host Service sandboxed to homeDir, /tmp/herdr-uploads, and any extraAllowedRoots.
+// If homeDir is empty and both os.UserHomeDir and os/user.Current fail, the service fails closed
+// with homeDir="" and ResolveAllowedPath rejects all paths.
+func NewService(homeDir string, extraAllowedRoots ...string) *Service {
+	return newServiceWithResolvers(homeDir, extraAllowedRoots, os.UserHomeDir, currentUserHomeDir)
+}
+
+func newServiceWithResolvers(
+	homeDir string,
+	extraAllowedRoots []string,
+	getEnvHome func() (string, error),
+	getUserHome func() (string, error),
+) *Service {
 	home := strings.TrimSpace(homeDir)
 	if home == "" {
-		if h, err := os.UserHomeDir(); err == nil && h != "" {
-			home = h
-		} else {
-			home = "/"
+		if getEnvHome != nil {
+			if h, err := getEnvHome(); err == nil && strings.TrimSpace(h) != "" {
+				home = strings.TrimSpace(h)
+			}
+		}
+		if home == "" && getUserHome != nil {
+			if h, err := getUserHome(); err == nil && strings.TrimSpace(h) != "" {
+				home = strings.TrimSpace(h)
+			}
 		}
 	}
-	home = filepath.Clean(home)
-	if abs, err := filepath.Abs(home); err == nil {
-		home = abs
+
+	if home != "" {
+		home = filepath.Clean(home)
+		if abs, err := filepath.Abs(home); err == nil {
+			home = filepath.Clean(abs)
+		}
+		if home == string(filepath.Separator) {
+			// Refuse to sandbox to filesystem root; fail closed instead.
+			home = ""
+		}
 	}
 
-	rawRoots := []string{home, "/tmp/herdr-uploads"}
+	if home == "" {
+		return &Service{
+			homeDir:          "",
+			allowedRoots:     nil,
+			allowedRealRoots: nil,
+		}
+	}
+
+	rawRoots := make([]string, 0, 2+len(extraAllowedRoots))
+	rawRoots = append(rawRoots, home, "/tmp/herdr-uploads")
+	for _, extra := range extraAllowedRoots {
+		trimmed := strings.TrimSpace(extra)
+		if trimmed == "" {
+			continue
+		}
+		cleaned := filepath.Clean(trimmed)
+		if abs, err := filepath.Abs(cleaned); err == nil {
+			cleaned = filepath.Clean(abs)
+		}
+		if cleaned == "" || cleaned == string(filepath.Separator) {
+			continue
+		}
+		rawRoots = append(rawRoots, cleaned)
+	}
+
 	allowedRoots := make([]string, 0, len(rawRoots)*2)
 	allowedRealRoots := make([]string, 0, len(rawRoots)*2)
 
 	addUnique := func(dst *[]string, p string) {
 		p = filepath.Clean(p)
+		if p == "" || p == string(filepath.Separator) {
+			return
+		}
 		for _, existing := range *dst {
 			if existing == p {
 				return
@@ -292,8 +350,11 @@ func (s *Service) HomeDir() string {
 }
 
 // ResolveAllowedPath expands ~, cleans the path, and enforces that both the cleaned path and its
-// symlink-resolved target stay within homeDir or /tmp/herdr-uploads.
+// symlink-resolved target stay within configured allowed roots. Fails closed if homeDir is unset.
 func (s *Service) ResolveAllowedPath(rawPath string) (string, error) {
+	if s.homeDir == "" || len(s.allowedRoots) == 0 || len(s.allowedRealRoots) == 0 {
+		return "", errors.New("sandbox home directory is not configured")
+	}
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
 		return "", errors.New("path is empty")
@@ -437,6 +498,9 @@ func (s *Service) ReadChunk(rawPath string, offsetBytes int64, maxBytes int, ali
 	if maxBytes <= 0 {
 		maxBytes = defaultReadChunkBytes
 	}
+	if maxBytes < utf8.UTFMax {
+		maxBytes = utf8.UTFMax
+	}
 	if maxBytes > maxReadChunkBytes {
 		maxBytes = maxReadChunkBytes
 	}
@@ -467,7 +531,9 @@ func (s *Service) ReadChunk(rawPath string, offsetBytes int64, maxBytes int, ali
 		}
 	}
 
-	emitted = trimIncompleteTrailingUTF8(emitted)
+	if !reachedEOF {
+		emitted = trimIncompleteTrailingUTF8(emitted)
+	}
 	nextOffset := offsetBytes + int64(len(emitted))
 	eof := nextOffset >= totalSize
 
@@ -481,7 +547,8 @@ func (s *Service) ReadChunk(rawPath string, offsetBytes int64, maxBytes int, ali
 	}, nil
 }
 
-// ReadBinary reads up to maxBytes of a file and returns it base64-encoded with a detected MIME type.
+// ReadBinary reads a file up to maxBytes (capped at 16 MiB) and returns it base64-encoded with a detected MIME type.
+// Returns an explicit error if the file exceeds the allowed maximum size.
 func (s *Service) ReadBinary(rawPath string, maxBytes int) (*ReadBinaryResult, error) {
 	resolved, err := s.ResolveAllowedPath(rawPath)
 	if err != nil {
@@ -507,10 +574,16 @@ func (s *Service) ReadBinary(rawPath string, maxBytes int) (*ReadBinaryResult, e
 	if maxBytes > maxReadBinaryBytes {
 		maxBytes = maxReadBinaryBytes
 	}
+	if info.Size() > int64(maxBytes) {
+		return nil, fmt.Errorf("file size %d exceeds maximum allowed %d bytes", info.Size(), maxBytes)
+	}
 
-	data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)))
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(data)) > int64(maxBytes) {
+		return nil, fmt.Errorf("file size exceeds maximum allowed %d bytes", maxBytes)
 	}
 
 	mimeType := detectBinaryMimeType(resolved, data)
@@ -743,13 +816,15 @@ func (s *Service) GitStatus(ctx context.Context, cwd string) (*GitStatusResult, 
 	}
 	res.IsRepo = true
 
-	statusOut, err := runCommandCapped(runCtx, resolvedCwd, 512*1024, "git", "status", "--porcelain=v2", "--branch")
+	statusOut, err := runCommandCapped(runCtx, resolvedCwd, 512*1024, "git", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch")
 	if err == nil {
 		for _, line := range strings.Split(string(statusOut), "\n") {
 			line = strings.TrimRight(line, "\r")
 			switch {
 			case strings.HasPrefix(line, "# branch.head "):
 				res.Branch = strings.TrimSpace(line[len("# branch.head "):])
+			case strings.HasPrefix(line, "# branch.upstream "):
+				res.Upstream = strings.TrimSpace(line[len("# branch.upstream "):])
 			case strings.HasPrefix(line, "# branch.ab "):
 				if m := reBranchAB.FindStringSubmatch(line); len(m) == 3 {
 					res.Ahead, _ = strconv.Atoi(m[1])
@@ -829,8 +904,8 @@ func (s *Service) GitDiff(ctx context.Context, cwd, filePath string) (string, er
 		return "", nil
 	}
 
-	argsHead := []string{"diff", "HEAD", "--no-color", "--unified=3"}
-	argsWork := []string{"diff", "--no-color", "--unified=3"}
+	argsHead := []string{"-c", "core.quotepath=false", "diff", "HEAD", "--no-color", "--unified=3"}
+	argsWork := []string{"-c", "core.quotepath=false", "diff", "--no-color", "--unified=3"}
 	trimmedFile := strings.TrimSpace(filePath)
 	if trimmedFile != "" {
 		cleanFile := filepath.Clean(strings.TrimLeft(trimmedFile, "/"))
@@ -1046,17 +1121,23 @@ func (s *Service) SqliteQuery(ctx context.Context, dbPath, sqlQuery string) (str
 	runCtx, cancel := withDefaultTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	out, err := runCommandCapped(runCtx, "", maxExecOutputBytes, "sqlite3", "-readonly", "-json", resolved, query)
+	out, err := runCommandCapped(runCtx, "", maxExecOutputBytes, "sqlite3", "-readonly", "-cmd", ".timeout 2000", "-json", resolved, query)
 	if err != nil {
 		return "", err
 	}
-	return string(out), nil
+	trimmedOut := strings.TrimSpace(string(out))
+	if trimmedOut == "" {
+		return "[]", nil
+	}
+	return trimmedOut, nil
 }
 
-// ExecReadOnlyAllowlisted executes strictly allowlisted read-only shell commands used by Molly Herdr.
+// ExecReadOnlyAllowlisted parses and executes strictly allowlisted read-only command patterns
+// used by Molly Herdr without ever invoking a shell (/bin/sh).
 func (s *Service) ExecReadOnlyAllowlisted(ctx context.Context, command string, timeoutMs int) (string, error) {
 	trimmed := strings.TrimSpace(command)
-	if err := s.validateAllowlistedCommand(trimmed); err != nil {
+	parsed, err := s.parseAllowlistedCommand(trimmed)
+	if err != nil {
 		return "", err
 	}
 
@@ -1070,92 +1151,836 @@ func (s *Service) ExecReadOnlyAllowlisted(ctx context.Context, command string, t
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, "/bin/sh", "-c", trimmed)
-	cmd.Dir = s.homeDir
-	stdout := &limitedBuffer{max: maxExecOutputBytes}
-	stderr := &limitedBuffer{max: 64 * 1024}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-
-	if err := cmd.Run(); err != nil {
-		if runCtx.Err() != nil {
-			return "", runCtx.Err()
+	switch parsed.kind {
+	case cmdKindXdgProbe:
+		xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME"))
+		if xdg == "" {
+			return "", nil
 		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && stdout.buf.Len() > 0 {
-			code := exitErr.ExitCode()
-			if code == 1 || code == 141 {
-				return stdout.buf.String(), nil
+		candidate := filepath.Join(xdg, filepath.FromSlash(parsed.xdgRelPath))
+		resolved, rerr := s.ResolveAllowedPath(candidate)
+		if rerr != nil {
+			return "", nil
+		}
+		info, serr := os.Stat(resolved)
+		if serr != nil || info.IsDir() {
+			return "", nil
+		}
+		return resolved + "\n", nil
+
+	case cmdKindIconProbe:
+		probes, perr := s.ProbeWorkspaceIcons(parsed.dirs)
+		if perr != nil {
+			return "", perr
+		}
+		var b strings.Builder
+		for _, p := range probes {
+			fmt.Fprintf(&b, "%s\t%s\t%s\t%d\n", p.Cwd, p.TechStack, p.IconRel, p.MtimeSec)
+		}
+		return b.String(), nil
+
+	case cmdKindIndexProbe:
+		projects, ierr := s.IndexProjects(runCtx, parsed.dirs, 1)
+		if ierr != nil {
+			return "", ierr
+		}
+		limit := len(projects)
+		if parsed.indexLimit > 0 && parsed.indexLimit < limit {
+			limit = parsed.indexLimit
+		}
+		var b strings.Builder
+		for _, p := range projects[:limit] {
+			flag := "0"
+			if p.IsGitRepo {
+				flag = "1"
+			}
+			fmt.Fprintf(&b, "%s\t%s\n", flag, p.Path)
+		}
+		return b.String(), nil
+
+	case cmdKindMkdir:
+		created, merr := s.Mkdir(parsed.mkdirTarget)
+		if merr != nil {
+			return "", merr
+		}
+		if parsed.mkdirEcho {
+			return created, nil
+		}
+		return "", nil
+
+	case cmdKindSqlite:
+		return s.SqliteQuery(runCtx, parsed.sqliteDBPath, parsed.sqliteQuery)
+
+	case cmdKindAgyModels:
+		out, aerr := runCommandCapped(runCtx, s.homeDir, maxExecOutputBytes, "agy", "models")
+		if aerr != nil {
+			return "", aerr
+		}
+		return string(out), nil
+
+	case cmdKindFind:
+		out, ferr := runCommandCappedOpts(runCtx, s.homeDir, maxExecOutputBytes, true, "find", parsed.findArgs...)
+		if ferr != nil {
+			if runCtx.Err() != nil {
+				return "", runCtx.Err()
+			}
+			var exitErr *exec.ExitError
+			if parsed.hadDevNull && len(parsed.pipeStages) > 0 && errors.As(ferr, &exitErr) && exitErr.ExitCode() == 1 {
+				out = nil
+			} else {
+				return "", ferr
 			}
 		}
-		errMsg := strings.TrimSpace(stderr.buf.String())
-		if errMsg != "" {
-			return "", fmt.Errorf("command failed: %w: %s", err, errMsg)
-		}
-		return "", fmt.Errorf("command failed: %w", err)
-	}
-	return stdout.buf.String(), nil
-}
-
-// --- Security & Command Validation Helpers ---
-
-func (s *Service) validateAllowlistedCommand(cmd string) error {
-	if cmd == "" {
-		return errors.New("command is empty")
-	}
-	if len(cmd) > 32*1024 {
-		return errors.New("command exceeds maximum length")
-	}
-	if strings.ContainsRune(cmd, 0) || strings.ContainsAny(cmd, "\r\n") {
-		return errors.New("command contains disallowed control characters")
-	}
-	if strings.ContainsRune(cmd, '`') {
-		return errors.New("backtick command substitution is not allowed")
-	}
-
-	// Reject explicit destructive commands / tokens.
-	if reDangerousCmd.MatchString(cmd) {
-		return errors.New("command matches denied destructive or privileged pattern")
-	}
-
-	// Strip benign /dev/null redirections before checking for output redirections to filesystem paths.
-	withoutDevNull := strings.ReplaceAll(cmd, "2>/dev/null", "")
-	withoutDevNull = strings.ReplaceAll(withoutDevNull, ">/dev/null", "")
-	if reDangerousRedirect.MatchString(withoutDevNull) {
-		return errors.New("output redirection to filesystem path is not allowed")
-	}
-
-	// Validate any $(...) substitutions: only arithmetic $((...)) and the two exact Herdr probe helpers are allowed.
-	if err := validateDollarSubshells(cmd); err != nil {
-		return err
-	}
-
-	// Match strict allowlisted patterns used by Molly Herdr.
-	switch {
-	case reAgyModels.MatchString(cmd):
-		return nil
-
-	case strings.HasPrefix(cmd, "find "):
-		return validateFindCommand(cmd)
-
-	case strings.HasPrefix(cmd, "sqlite3 -json ") || strings.HasPrefix(cmd, "sqlite3 -readonly -json "):
-		return validateSqliteShellCommand(cmd)
-
-	case strings.HasPrefix(cmd, `if [ -n "$XDG_DATA_HOME" ]`):
-		return validateXdgProbeCommand(cmd)
-
-	case strings.HasPrefix(cmd, "mkdir -p -- "):
-		return s.validateMkdirCommand(cmd)
-
-	case strings.HasPrefix(cmd, "for dir in "):
-		return validateIconProbeCommand(cmd)
-
-	case strings.HasPrefix(cmd, "c=0; for root in ") || strings.HasPrefix(cmd, "for root in "):
-		return validateIndexProbeCommand(cmd)
+		return applyPipeStages(string(out), parsed.pipeStages), nil
 
 	default:
-		return errors.New("command is not in read-only allowlist")
+		return "", errors.New("permission denied: command is not in read-only allowlist")
 	}
+}
+
+// --- Security & Command Parsing Helpers (Zero-Shell) ---
+
+type allowlistedCmdKind int
+
+const (
+	cmdKindUnknown allowlistedCmdKind = iota
+	cmdKindXdgProbe
+	cmdKindIconProbe
+	cmdKindIndexProbe
+	cmdKindMkdir
+	cmdKindSqlite
+	cmdKindAgyModels
+	cmdKindFind
+)
+
+type pipeStageKind int
+
+const (
+	pipeSort pipeStageKind = iota
+	pipeHead
+	pipeTail
+	pipeWc
+)
+
+type pipeStage struct {
+	kind       pipeStageKind
+	reverse    bool
+	unique     bool
+	foldCase   bool
+	numeric    bool
+	count      int
+	wcLines    bool
+	wcWords    bool
+	wcBytes    bool
+}
+
+type parsedAllowlistedCmd struct {
+	kind         allowlistedCmdKind
+	xdgRelPath   string
+	dirs         []string
+	indexLimit   int
+	mkdirTarget  string
+	mkdirEcho    bool
+	sqliteDBPath string
+	sqliteQuery  string
+	findArgs     []string
+	hadDevNull   bool
+	pipeStages   []pipeStage
+}
+
+func (s *Service) validateAllowlistedCommand(cmd string) error {
+	_, err := s.parseAllowlistedCommand(strings.TrimSpace(cmd))
+	return err
+}
+
+func (s *Service) parseAllowlistedCommand(cmd string) (*parsedAllowlistedCmd, error) {
+	if cmd == "" {
+		return nil, errors.New("permission denied: command is empty")
+	}
+	if len(cmd) > 32*1024 {
+		return nil, errors.New("permission denied: command exceeds maximum length")
+	}
+	if strings.ContainsRune(cmd, 0) || strings.ContainsAny(cmd, "\r\n") {
+		return nil, errors.New("permission denied: command contains disallowed control characters")
+	}
+	if strings.ContainsRune(cmd, '`') {
+		return nil, errors.New("permission denied: backtick command substitution is not allowed")
+	}
+
+	// Match strict allowlisted patterns used by Molly Herdr — NEVER executed via a shell.
+	switch {
+	case reAgyModels.MatchString(cmd):
+		return &parsedAllowlistedCmd{kind: cmdKindAgyModels}, nil
+
+	case strings.HasPrefix(cmd, "find "):
+		return s.parseFindCommand(cmd)
+
+	case strings.HasPrefix(cmd, "sqlite3 "):
+		return s.parseSqliteCommand(cmd)
+
+	case strings.HasPrefix(cmd, `if [ -n "$XDG_DATA_HOME" ]`):
+		return parseXdgProbeCommand(cmd)
+
+	case strings.HasPrefix(cmd, "mkdir -p "):
+		return s.parseMkdirCommand(cmd)
+
+	case strings.HasPrefix(cmd, "for dir in "):
+		return parseIconProbeCommand(cmd)
+
+	case strings.HasPrefix(cmd, "c=0; for root in ") || strings.HasPrefix(cmd, "for root in "):
+		return parseIndexProbeCommand(cmd)
+
+	default:
+		return nil, errors.New("permission denied: command is not in read-only allowlist")
+	}
+}
+
+func parseXdgProbeCommand(cmd string) (*parsedAllowlistedCmd, error) {
+	m := reXdgProbe.FindStringSubmatch(cmd)
+	if len(m) != 3 || m[1] != m[2] {
+		return nil, errors.New("permission denied: invalid XDG_DATA_HOME probe syntax")
+	}
+	rel := filepath.ToSlash(filepath.Clean(m[1]))
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") {
+		return nil, errors.New("permission denied: invalid XDG_DATA_HOME relative path")
+	}
+	return &parsedAllowlistedCmd{
+		kind:       cmdKindXdgProbe,
+		xdgRelPath: rel,
+	}, nil
+}
+
+func parseIconProbeCommand(cmd string) (*parsedAllowlistedCmd, error) {
+	if !strings.HasSuffix(cmd, "; done") {
+		return nil, errors.New("permission denied: icon probe loop must end with '; done'")
+	}
+
+	rest := cmd[len("for dir in "):]
+	idx := indexUnquoted(rest, "; do ")
+	if idx < 0 {
+		return nil, errors.New("permission denied: malformed icon probe header")
+	}
+	dirListRaw := strings.TrimSpace(rest[:idx])
+	body := rest[idx+len("; do "):]
+
+	if reDangerousCmd.MatchString(body) {
+		return nil, errors.New("permission denied: command matches denied destructive or privileged pattern")
+	}
+	if err := validateDollarSubshells(body); err != nil {
+		return nil, fmt.Errorf("permission denied: %w", err)
+	}
+	withoutDevNull := strings.ReplaceAll(body, "2>/dev/null", "")
+	withoutDevNull = strings.ReplaceAll(withoutDevNull, ">/dev/null", "")
+	if containsUnquotedAny(withoutDevNull, ">", "<") {
+		return nil, errors.New("permission denied: redirection is not allowed in icon probe")
+	}
+	if !strings.Contains(body, `printf '%s\t%s\t%s\t%s\n' "$dir" "$st" "$ic" "$mt"`) {
+		return nil, errors.New("permission denied: invalid icon probe format")
+	}
+
+	dirs, err := tokenizeShellWords(dirListRaw)
+	if err != nil || len(dirs) == 0 {
+		return nil, errors.New("permission denied: invalid directory arguments in icon probe")
+	}
+	return &parsedAllowlistedCmd{
+		kind: cmdKindIconProbe,
+		dirs: dirs,
+	}, nil
+}
+
+func parseIndexProbeCommand(cmd string) (*parsedAllowlistedCmd, error) {
+	if !strings.HasSuffix(cmd, "; done") {
+		return nil, errors.New("permission denied: index probe loop must end with '; done'")
+	}
+
+	var rest string
+	if strings.HasPrefix(cmd, "c=0; for root in ") {
+		rest = cmd[len("c=0; for root in "):]
+	} else {
+		rest = cmd[len("for root in "):]
+	}
+	idx := indexUnquoted(rest, "; do ")
+	if idx < 0 {
+		return nil, errors.New("permission denied: malformed index probe header")
+	}
+	rootListRaw := strings.TrimSpace(rest[:idx])
+	body := rest[idx+len("; do "):]
+
+	if reDangerousCmd.MatchString(body) {
+		return nil, errors.New("permission denied: command matches denied destructive or privileged pattern")
+	}
+	if err := validateDollarSubshells(body); err != nil {
+		return nil, fmt.Errorf("permission denied: %w", err)
+	}
+	withoutDevNull := strings.ReplaceAll(body, "2>/dev/null", "")
+	withoutDevNull = strings.ReplaceAll(withoutDevNull, ">/dev/null", "")
+	if containsUnquotedAny(withoutDevNull, ">", "<") {
+		return nil, errors.New("permission denied: redirection is not allowed in index probe")
+	}
+	if !strings.Contains(body, `printf '1\t%s\n'`) && !strings.Contains(body, `printf '0\t%s\n'`) {
+		return nil, errors.New("permission denied: invalid index probe format")
+	}
+
+	roots, err := tokenizeShellWords(rootListRaw)
+	if err != nil || len(roots) == 0 {
+		return nil, errors.New("permission denied: invalid root arguments in index probe")
+	}
+	limit := 0
+	if strings.Contains(body, `"-ge 90"`) || strings.Contains(body, `-ge 90`) {
+		limit = 90
+	}
+	return &parsedAllowlistedCmd{
+		kind:       cmdKindIndexProbe,
+		dirs:       roots,
+		indexLimit: limit,
+	}, nil
+}
+
+func (s *Service) parseMkdirCommand(cmd string) (*parsedAllowlistedCmd, error) {
+	if containsUnquotedAny(cmd, ";", "|", "||", ">", "<") {
+		return nil, errors.New("permission denied: mkdir command contains disallowed shell operators")
+	}
+	parts := splitUnquotedDoubleAmp(cmd)
+	if len(parts) > 2 {
+		return nil, errors.New("permission denied: mkdir command has too many chained stages")
+	}
+
+	mkTokens, err := tokenizeShellWords(parts[0])
+	if err != nil {
+		return nil, fmt.Errorf("permission denied: invalid mkdir arguments: %w", err)
+	}
+	var targetPath string
+	switch {
+	case len(mkTokens) == 4 && mkTokens[0] == "mkdir" && mkTokens[1] == "-p" && mkTokens[2] == "--":
+		targetPath = mkTokens[3]
+	case len(mkTokens) == 3 && mkTokens[0] == "mkdir" && mkTokens[1] == "-p" && !strings.HasPrefix(mkTokens[2], "-"):
+		targetPath = mkTokens[2]
+	default:
+		return nil, errors.New("permission denied: mkdir must be of form 'mkdir -p [--] <path>'")
+	}
+
+	resolved, err := s.ResolveAllowedPath(targetPath)
+	if err != nil {
+		return nil, fmt.Errorf("permission denied: mkdir target not allowed: %w", err)
+	}
+
+	echo := false
+	if len(parts) == 2 {
+		pTokens, perr := tokenizeShellWords(parts[1])
+		if perr != nil || len(pTokens) != 3 || pTokens[0] != "printf" || pTokens[1] != "%s" {
+			return nil, errors.New("permission denied: only \"printf '%s' <path>\" may follow mkdir -p")
+		}
+		echoResolved, err := s.ResolveAllowedPath(pTokens[2])
+		if err != nil || echoResolved != resolved {
+			return nil, errors.New("permission denied: printf argument must match mkdir target")
+		}
+		echo = true
+	}
+
+	return &parsedAllowlistedCmd{
+		kind:        cmdKindMkdir,
+		mkdirTarget: resolved,
+		mkdirEcho:   echo,
+	}, nil
+}
+
+func (s *Service) parseSqliteCommand(cmd string) (*parsedAllowlistedCmd, error) {
+	if containsUnquotedAny(cmd, ";", "&&", "||", "|") {
+		return nil, errors.New("permission denied: sqlite3 command cannot chain shell operators")
+	}
+	body, _ := stripTrailingDevNull(cmd)
+	if containsUnquotedAny(body, ">", "<") {
+		return nil, errors.New("permission denied: redirection is not allowed in sqlite3 command")
+	}
+	tokens, err := tokenizeShellWords(body)
+	if err != nil || len(tokens) < 4 || tokens[0] != "sqlite3" {
+		return nil, errors.New("permission denied: invalid sqlite3 command syntax")
+	}
+
+	sawJSON := false
+	positional := make([]string, 0, 2)
+	for _, tok := range tokens[1:] {
+		if len(positional) == 0 && strings.HasPrefix(tok, "-") {
+			switch tok {
+			case "-json":
+				sawJSON = true
+			case "-readonly":
+				// Always enforced by s.SqliteQuery.
+			default:
+				return nil, fmt.Errorf("permission denied: disallowed sqlite3 flag %q", tok)
+			}
+			continue
+		}
+		positional = append(positional, tok)
+	}
+	if !sawJSON || len(positional) != 2 {
+		return nil, errors.New("permission denied: sqlite3 must specify -json <dbPath> <query>")
+	}
+
+	dbPath, sqlQuery := positional[0], positional[1]
+	resolvedDB, err := s.ResolveAllowedPath(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("permission denied: sqlite3 path not allowed: %w", err)
+	}
+	ext := strings.ToLower(filepath.Ext(resolvedDB))
+	if ext != ".db" && ext != ".sqlite" && ext != ".sqlite3" {
+		return nil, fmt.Errorf("permission denied: database path %q must have .db or .sqlite extension", dbPath)
+	}
+	if err := validateReadOnlySQL(sqlQuery); err != nil {
+		return nil, fmt.Errorf("permission denied: %w", err)
+	}
+
+	return &parsedAllowlistedCmd{
+		kind:         cmdKindSqlite,
+		sqliteDBPath: resolvedDB,
+		sqliteQuery:  sqlQuery,
+	}, nil
+}
+
+var deniedFindFlags = map[string]bool{
+	"-exec":    true,
+	"-execdir": true,
+	"-ok":      true,
+	"-okdir":   true,
+	"-delete":  true,
+	"-fprint":  true,
+	"-fprint0": true,
+	"-fprintf": true,
+	"-fls":     true,
+	"-ls":      true,
+	"-L":       true,
+}
+
+var allowedFindUnaryFlags = map[string]bool{
+	"-print":  true,
+	"-print0": true,
+	"-depth":  true,
+	"-not":    true,
+	"!":       true,
+	"-and":    true,
+	"-a":      true,
+	"-or":     true,
+	"-o":      true,
+}
+
+var allowedFindArgFlags = map[string]bool{
+	"-maxdepth":  true,
+	"-mindepth":  true,
+	"-type":      true,
+	"-name":      true,
+	"-iname":     true,
+	"-path":      true,
+	"-ipath":     true,
+	"-wholename": true,
+	"-mtime":     true,
+	"-mmin":      true,
+	"-ctime":     true,
+	"-cmin":      true,
+	"-size":      true,
+}
+
+func (s *Service) parseFindCommand(cmd string) (*parsedAllowlistedCmd, error) {
+	if containsUnquotedAny(cmd, ";", "&&", "||") {
+		return nil, errors.New("permission denied: find command cannot chain arbitrary shell commands")
+	}
+	segments := splitUnquotedPipe(cmd)
+	if len(segments) == 0 {
+		return nil, errors.New("permission denied: invalid find command")
+	}
+
+	findSegment, hadDevNull := stripTrailingDevNull(segments[0])
+	if containsUnquotedAny(findSegment, ">", "<") {
+		return nil, errors.New("permission denied: redirection is not allowed in find command")
+	}
+
+	tokens, err := tokenizeShellWords(findSegment)
+	if err != nil || len(tokens) < 2 || tokens[0] != "find" {
+		return nil, errors.New("permission denied: invalid find command arguments")
+	}
+
+	// Parse leading search root paths (everything before first option/predicate).
+	idx := 1
+	safeArgs := make([]string, 0, len(tokens))
+	rootCount := 0
+	for idx < len(tokens) {
+		tok := tokens[idx]
+		if strings.HasPrefix(tok, "-") || tok == "!" || tok == "(" || tok == ")" {
+			break
+		}
+		resolvedRoot, rerr := s.ResolveAllowedPath(tok)
+		if rerr != nil {
+			return nil, fmt.Errorf("permission denied: find root %q not allowed: %w", tok, rerr)
+		}
+		safeArgs = append(safeArgs, resolvedRoot)
+		rootCount++
+		idx++
+	}
+	if rootCount == 0 {
+		return nil, errors.New("permission denied: find command must specify at least one allowed root path")
+	}
+
+	// Validate all find predicates strictly AFTER quote-stripping.
+	for idx < len(tokens) {
+		flag := tokens[idx]
+		if deniedFindFlags[flag] {
+			return nil, fmt.Errorf("permission denied: find flag %q is forbidden", flag)
+		}
+		if allowedFindUnaryFlags[flag] {
+			safeArgs = append(safeArgs, flag)
+			idx++
+			continue
+		}
+		if allowedFindArgFlags[flag] {
+			if idx+1 >= len(tokens) {
+				return nil, fmt.Errorf("permission denied: find flag %q missing argument", flag)
+			}
+			val := tokens[idx+1]
+			switch flag {
+			case "-maxdepth", "-mindepth":
+				n, nerr := strconv.Atoi(val)
+				if nerr != nil || n < 0 || n > 20 {
+					return nil, fmt.Errorf("permission denied: invalid %s value %q", flag, val)
+				}
+			case "-type":
+				if val != "f" && val != "d" && val != "l" {
+					return nil, fmt.Errorf("permission denied: disallowed find -type %q", val)
+				}
+			}
+			safeArgs = append(safeArgs, flag, val)
+			idx += 2
+			continue
+		}
+		return nil, fmt.Errorf("permission denied: disallowed find argument %q", flag)
+	}
+
+	// Parse trailing read-only pipe stages (executed purely in Go memory).
+	pipeStages := make([]pipeStage, 0, len(segments)-1)
+	for _, rawStage := range segments[1:] {
+		if containsUnquotedAny(rawStage, ">", "<") {
+			return nil, errors.New("permission denied: redirection is not allowed in pipe stage")
+		}
+		stage, serr := parsePipeStage(rawStage)
+		if serr != nil {
+			return nil, fmt.Errorf("permission denied: %w", serr)
+		}
+		pipeStages = append(pipeStages, stage)
+	}
+
+	return &parsedAllowlistedCmd{
+		kind:       cmdKindFind,
+		findArgs:   safeArgs,
+		hadDevNull: hadDevNull,
+		pipeStages: pipeStages,
+	}, nil
+}
+
+func parsePipeStage(raw string) (pipeStage, error) {
+	tokens, err := tokenizeShellWords(raw)
+	if err != nil || len(tokens) == 0 {
+		return pipeStage{}, errors.New("invalid pipe stage")
+	}
+	switch tokens[0] {
+	case "sort":
+		st := pipeStage{kind: pipeSort}
+		for _, tok := range tokens[1:] {
+			if !strings.HasPrefix(tok, "-") || len(tok) < 2 {
+				return pipeStage{}, fmt.Errorf("disallowed sort argument %q", tok)
+			}
+			for _, ch := range tok[1:] {
+				switch ch {
+				case 'r':
+					st.reverse = true
+				case 'u':
+					st.unique = true
+				case 'f':
+					st.foldCase = true
+				case 'n':
+					st.numeric = true
+				default:
+					return pipeStage{}, fmt.Errorf("disallowed sort flag -%c", ch)
+				}
+			}
+		}
+		return st, nil
+
+	case "head", "tail":
+		kind := pipeHead
+		if tokens[0] == "tail" {
+			kind = pipeTail
+		}
+		count := 10
+		switch len(tokens) {
+		case 1:
+		case 2:
+			arg := tokens[1]
+			if !strings.HasPrefix(arg, "-") {
+				return pipeStage{}, fmt.Errorf("disallowed %s argument %q", tokens[0], arg)
+			}
+			n, err := strconv.Atoi(arg[1:])
+			if err != nil || n < 0 {
+				return pipeStage{}, fmt.Errorf("invalid %s count %q", tokens[0], arg)
+			}
+			count = n
+		case 3:
+			if tokens[1] != "-n" {
+				return pipeStage{}, fmt.Errorf("disallowed %s flag %q", tokens[0], tokens[1])
+			}
+			n, err := strconv.Atoi(tokens[2])
+			if err != nil || n < 0 {
+				return pipeStage{}, fmt.Errorf("invalid %s count %q", tokens[0], tokens[2])
+			}
+			count = n
+		default:
+			return pipeStage{}, fmt.Errorf("disallowed %s arguments", tokens[0])
+		}
+		return pipeStage{kind: kind, count: count}, nil
+
+	case "wc":
+		st := pipeStage{kind: pipeWc}
+		if len(tokens) == 1 {
+			st.wcLines, st.wcWords, st.wcBytes = true, true, true
+			return st, nil
+		}
+		for _, tok := range tokens[1:] {
+			if !strings.HasPrefix(tok, "-") || len(tok) < 2 {
+				return pipeStage{}, fmt.Errorf("disallowed wc argument %q", tok)
+			}
+			for _, ch := range tok[1:] {
+				switch ch {
+				case 'l':
+					st.wcLines = true
+				case 'w':
+					st.wcWords = true
+				case 'c':
+					st.wcBytes = true
+				default:
+					return pipeStage{}, fmt.Errorf("disallowed wc flag -%c", ch)
+				}
+			}
+		}
+		return st, nil
+
+	default:
+		return pipeStage{}, fmt.Errorf("disallowed pipe stage %q", tokens[0])
+	}
+}
+
+func applyPipeStages(input string, stages []pipeStage) string {
+	out := input
+	for _, st := range stages {
+		switch st.kind {
+		case pipeSort:
+			lines := splitLinesPreserveNone(out)
+			sort.SliceStable(lines, func(i, j int) bool {
+				a, b := lines[i], lines[j]
+				var less bool
+				if st.numeric {
+					fa, ea := strconv.ParseFloat(strings.TrimSpace(a), 64)
+					fb, eb := strconv.ParseFloat(strings.TrimSpace(b), 64)
+					if ea == nil && eb == nil && fa != fb {
+						less = fa < fb
+					} else if st.foldCase {
+						less = strings.ToLower(a) < strings.ToLower(b)
+					} else {
+						less = a < b
+					}
+				} else if st.foldCase {
+					la, lb := strings.ToLower(a), strings.ToLower(b)
+					if la != lb {
+						less = la < lb
+					} else {
+						less = a < b
+					}
+				} else {
+					less = a < b
+				}
+				if st.reverse {
+					return !less && a != b
+				}
+				return less
+			})
+			if st.unique && len(lines) > 1 {
+				dedup := lines[:1]
+				for _, l := range lines[1:] {
+					prev := dedup[len(dedup)-1]
+					same := l == prev
+					if st.foldCase {
+						same = strings.EqualFold(l, prev)
+					}
+					if !same {
+						dedup = append(dedup, l)
+					}
+				}
+				lines = dedup
+			}
+			out = joinLines(lines)
+
+		case pipeHead:
+			lines := splitLinesPreserveNone(out)
+			if st.count < len(lines) {
+				lines = lines[:st.count]
+			}
+			out = joinLines(lines)
+
+		case pipeTail:
+			lines := splitLinesPreserveNone(out)
+			if st.count < len(lines) {
+				lines = lines[len(lines)-st.count:]
+			}
+			out = joinLines(lines)
+
+		case pipeWc:
+			var parts []string
+			if st.wcLines {
+				parts = append(parts, strconv.Itoa(strings.Count(out, "\n")))
+			}
+			if st.wcWords {
+				parts = append(parts, strconv.Itoa(len(strings.Fields(out))))
+			}
+			if st.wcBytes {
+				parts = append(parts, strconv.Itoa(len(out)))
+			}
+			out = strings.Join(parts, " ") + "\n"
+		}
+	}
+	return out
+}
+
+func splitLinesPreserveNone(s string) []string {
+	if s == "" {
+		return nil
+	}
+	trimmed := strings.TrimSuffix(s, "\n")
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "\n")
+}
+
+func joinLines(lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func stripTrailingDevNull(s string) (string, bool) {
+	t := strings.TrimSpace(s)
+	const suffix = "2>/dev/null"
+	if strings.HasSuffix(t, suffix) {
+		prefix := t[:len(t)-len(suffix)]
+		if len(prefix) > 0 && (prefix[len(prefix)-1] == ' ' || prefix[len(prefix)-1] == '\t') {
+			return strings.TrimSpace(prefix), true
+		}
+	}
+	return t, false
+}
+
+func indexUnquoted(s, sep string) int {
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if c == '\\' && !inSingle && i+1 < len(s) {
+			i++
+			continue
+		}
+		if !inSingle && !inDouble && strings.HasPrefix(s[i:], sep) {
+			return i
+		}
+	}
+	return -1
+}
+
+// tokenizeShellWords performs strict POSIX-style word splitting without variable expansion,
+// subshells, or shell operators. Any unquoted operator or double-quoted $/backtick is rejected.
+func tokenizeShellWords(s string) ([]string, error) {
+	var words []string
+	var cur strings.Builder
+	inWord := false
+	inSingle := false
+	inDouble := false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				inDouble = false
+				continue
+			}
+			if c == '$' || c == '`' {
+				return nil, errors.New("shell expansion inside double quotes is not allowed")
+			}
+			if c == '\\' {
+				if i+1 >= len(s) {
+					return nil, errors.New("unterminated escape in double quotes")
+				}
+				next := s[i+1]
+				if next == '"' || next == '\\' || next == '$' || next == '`' {
+					cur.WriteByte(next)
+				} else {
+					cur.WriteByte('\\')
+					cur.WriteByte(next)
+				}
+				i++
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+
+		// Outside quotes
+		switch c {
+		case ' ', '\t':
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		case '\'':
+			inSingle = true
+			inWord = true
+		case '"':
+			inDouble = true
+			inWord = true
+		case '\\':
+			if i+1 >= len(s) {
+				return nil, errors.New("trailing backslash")
+			}
+			i++
+			cur.WriteByte(s[i])
+			inWord = true
+		case ';', '|', '&', '>', '<', '(', ')', '`', '$', '\n', '\r':
+			return nil, fmt.Errorf("disallowed unquoted shell metacharacter %q", c)
+		default:
+			cur.WriteByte(c)
+			inWord = true
+		}
+	}
+
+	if inSingle || inDouble {
+		return nil, errors.New("unterminated quote")
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words, nil
 }
 
 func validateDollarSubshells(cmd string) error {
@@ -1207,137 +2032,286 @@ func validateDollarSubshells(cmd string) error {
 	return nil
 }
 
-func validateFindCommand(cmd string) error {
-	if reFindDangerFlag.MatchString(cmd) {
-		return errors.New("find command contains disallowed action flag")
-	}
-	if containsUnquotedAny(cmd, ";", "&&", "||") {
-		return errors.New("find command cannot chain arbitrary shell commands")
-	}
-	segments := splitUnquotedPipe(cmd)
-	if len(segments) == 0 {
-		return errors.New("invalid find command")
-	}
-	// Trailing pipeline stages may only be read-only filters (sort, head, tail, wc).
-	for _, seg := range segments[1:] {
-		s := strings.TrimSpace(seg)
-		if !reSafePipeTarget.MatchString(s) {
-			return fmt.Errorf("disallowed pipe stage %q in find command", s)
-		}
-	}
-	return nil
+// --- SQL Read-Only Lexical Validator ---
+
+type sqlTokKind int
+
+const (
+	sqlWord sqlTokKind = iota
+	sqlLiteral
+	sqlSemi
+	sqlEq
+	sqlLParen
+	sqlRParen
+	sqlDot
+	sqlOther
+)
+
+type sqlToken struct {
+	kind sqlTokKind
+	text string
 }
 
-func validateSqliteShellCommand(cmd string) error {
-	if containsUnquotedAny(cmd, ";", "&&", "||", "|") {
-		return errors.New("sqlite3 command cannot chain shell operators")
-	}
-	lower := strings.ToLower(cmd)
-	for _, dot := range []string{".shell", ".system", ".output", ".once", ".save", ".load", ".import", ".read", ".cd"} {
-		if strings.Contains(lower, dot) {
-			return errors.New("sqlite3 dot-commands are not allowed")
-		}
-	}
-	return nil
+var readOnlyArglessPragmas = map[string]bool{
+	"database_list":   true,
+	"table_list":      true,
+	"collation_list":  true,
+	"function_list":   true,
+	"module_list":     true,
+	"pragma_list":     true,
+	"compile_options": true,
+	"encoding":        true,
+	"page_size":       true,
+	"page_count":      true,
+	"schema_version":  true,
+	"user_version":    true,
+	"application_id":  true,
+	"data_version":    true,
+	"freelist_count":  true,
+	"journal_mode":    true,
+	"foreign_keys":    true,
+	"cache_size":      true,
+	"integrity_check": true,
+	"quick_check":     true,
 }
 
-func validateXdgProbeCommand(cmd string) error {
-	if !strings.HasSuffix(cmd, "; fi") {
-		return errors.New("invalid XDG_DATA_HOME probe syntax")
-	}
-	if strings.Contains(cmd, "|") {
-		return errors.New("pipes are not allowed in XDG_DATA_HOME probe")
-	}
-	return nil
+var readOnlyIntrospectionPragmas = map[string]bool{
+	"table_info":       true,
+	"table_xinfo":      true,
+	"table_list":       true,
+	"index_list":       true,
+	"index_info":       true,
+	"index_xinfo":      true,
+	"foreign_key_list": true,
 }
 
-func (s *Service) validateMkdirCommand(cmd string) error {
-	if containsUnquotedAny(cmd, ";", "|", "||") {
-		return errors.New("mkdir command contains disallowed shell operators")
-	}
-	rest := strings.TrimSpace(cmd[len("mkdir -p -- "):])
-	// Optionally followed by: && printf '%s' <quotedPath>
-	parts := splitUnquotedDoubleAmp(rest)
-	if len(parts) > 2 {
-		return errors.New("mkdir command has too many chained stages")
-	}
-	targetRaw := strings.TrimSpace(parts[0])
-	targetPath, ok := unquoteSingleOrPlain(targetRaw)
-	if !ok || targetPath == "" {
-		return errors.New("mkdir target must be a single path")
-	}
-	if _, err := s.ResolveAllowedPath(targetPath); err != nil {
-		return fmt.Errorf("mkdir target not allowed: %w", err)
-	}
-	if len(parts) == 2 {
-		second := strings.TrimSpace(parts[1])
-		if !strings.HasPrefix(second, "printf '%s' ") {
-			return errors.New("only printf '%s' <path> may follow mkdir -p --")
-		}
-		echoArg := strings.TrimSpace(second[len("printf '%s' "):])
-		if _, ok := unquoteSingleOrPlain(echoArg); !ok {
-			return errors.New("invalid printf argument after mkdir")
-		}
-	}
-	return nil
-}
-
-func validateIconProbeCommand(cmd string) error {
-	if !strings.HasSuffix(cmd, "; done") {
-		return errors.New("icon probe loop must end with '; done'")
-	}
-	if !strings.Contains(cmd, `printf '%s\t%s\t%s\t%s\n'`) {
-		return errors.New("invalid icon probe format")
-	}
-	return nil
-}
-
-func validateIndexProbeCommand(cmd string) error {
-	if !strings.HasSuffix(cmd, "; done") {
-		return errors.New("index probe loop must end with '; done'")
-	}
-	if !strings.Contains(cmd, `printf '1\t%s\n'`) && !strings.Contains(cmd, `printf '0\t%s\n'`) {
-		return errors.New("invalid index probe format")
-	}
-	return nil
+var mutatingSQLKeywords = map[string]bool{
+	"INSERT":    true,
+	"UPDATE":    true,
+	"DELETE":    true,
+	"DROP":      true,
+	"ALTER":     true,
+	"CREATE":    true,
+	"ATTACH":    true,
+	"DETACH":    true,
+	"VACUUM":    true,
+	"REINDEX":   true,
+	"BEGIN":     true,
+	"COMMIT":    true,
+	"ROLLBACK":  true,
+	"SAVEPOINT": true,
+	"RELEASE":   true,
+	"PRAGMA":    true,
 }
 
 func validateReadOnlySQL(query string) error {
+	if strings.ContainsRune(query, 0) {
+		return errors.New("sql query contains null byte")
+	}
 	for _, line := range strings.Split(query, "\n") {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, ".") {
 			return errors.New("sqlite dot-commands are not allowed")
 		}
 	}
-	cleaned := stripLeadingSQLComments(query)
-	if !reSQLReadOnlyStart.MatchString(cleaned) {
+
+	tokens, err := tokenizeSQL(query)
+	if err != nil {
+		return err
+	}
+	if len(tokens) == 0 {
+		return errors.New("sql query is empty")
+	}
+
+	// Reject any semicolon outside string literals except a single optional trailing semicolon.
+	for i, tok := range tokens {
+		if tok.kind == sqlSemi {
+			if i != len(tokens)-1 {
+				return errors.New("multi-statement SQL queries are not allowed")
+			}
+		}
+	}
+	if tokens[len(tokens)-1].kind == sqlSemi {
+		tokens = tokens[:len(tokens)-1]
+	}
+	if len(tokens) == 0 {
+		return errors.New("sql query is empty")
+	}
+
+	if tokens[0].kind != sqlWord {
 		return errors.New("only read-only SQL queries (SELECT, WITH, EXPLAIN, PRAGMA) are allowed")
 	}
-	return nil
+	first := strings.ToUpper(tokens[0].text)
+	switch first {
+	case "PRAGMA":
+		return validateReadOnlyPragma(tokens[1:])
+	case "SELECT", "WITH", "EXPLAIN":
+		for i, tok := range tokens {
+			if tok.kind != sqlWord {
+				continue
+			}
+			upper := strings.ToUpper(tok.text)
+			if mutatingSQLKeywords[upper] {
+				return fmt.Errorf("mutating or disallowed SQL keyword %q is not allowed", upper)
+			}
+			if upper == "REPLACE" {
+				// Allow REPLACE(...) string function inside SELECT expressions, reject REPLACE INTO statements.
+				if i+1 >= len(tokens) || tokens[i+1].kind != sqlLParen {
+					return errors.New("mutating SQL keyword \"REPLACE\" is not allowed")
+				}
+			}
+		}
+		return nil
+	default:
+		return errors.New("only read-only SQL queries (SELECT, WITH, EXPLAIN, PRAGMA) are allowed")
+	}
 }
 
-func stripLeadingSQLComments(q string) string {
-	s := strings.TrimSpace(q)
-	for {
-		if strings.HasPrefix(s, "--") {
-			idx := strings.IndexByte(s, '\n')
-			if idx < 0 {
-				return ""
-			}
-			s = strings.TrimSpace(s[idx+1:])
-			continue
+func validateReadOnlyPragma(rest []sqlToken) error {
+	if len(rest) == 0 {
+		return errors.New("incomplete PRAGMA statement")
+	}
+	for _, tok := range rest {
+		if tok.kind == sqlEq {
+			return errors.New("write-side-effect PRAGMA assignment is not allowed")
 		}
-		if strings.HasPrefix(s, "/*") {
-			idx := strings.Index(s[2:], "*/")
-			if idx < 0 {
-				return ""
-			}
-			s = strings.TrimSpace(s[idx+4:])
-			continue
+	}
+
+	// Support optional schema prefix: PRAGMA main.table_info(...)
+	idx := 0
+	if rest[idx].kind != sqlWord && rest[idx].kind != sqlLiteral {
+		return errors.New("invalid PRAGMA name")
+	}
+	name := strings.ToLower(unquoteSQLIdent(rest[idx].text))
+	idx++
+	if idx+1 < len(rest) && rest[idx].kind == sqlDot {
+		if rest[idx+1].kind != sqlWord && rest[idx+1].kind != sqlLiteral {
+			return errors.New("invalid schema-qualified PRAGMA name")
 		}
-		break
+		name = strings.ToLower(unquoteSQLIdent(rest[idx+1].text))
+		idx += 2
+	}
+
+	rem := rest[idx:]
+	if len(rem) == 0 {
+		if readOnlyArglessPragmas[name] {
+			return nil
+		}
+		return fmt.Errorf("PRAGMA %q is not in read-only allowlist", name)
+	}
+
+	// Parenthesized argument form: ONLY allowed for read-only introspection pragmas.
+	if readOnlyIntrospectionPragmas[name] &&
+		len(rem) == 3 &&
+		rem[0].kind == sqlLParen &&
+		(rem[1].kind == sqlWord || rem[1].kind == sqlLiteral) &&
+		rem[2].kind == sqlRParen {
+		return nil
+	}
+	return fmt.Errorf("write-side-effect or disallowed PRAGMA %q is not allowed", name)
+}
+
+func unquoteSQLIdent(s string) string {
+	if len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') ||
+			(s[0] == '`' && s[len(s)-1] == '`') ||
+			(s[0] == '[' && s[len(s)-1] == ']') ||
+			(s[0] == '\'' && s[len(s)-1] == '\'') {
+			return s[1 : len(s)-1]
+		}
 	}
 	return s
+}
+
+func tokenizeSQL(q string) ([]sqlToken, error) {
+	var tokens []sqlToken
+	n := len(q)
+	for i := 0; i < n; {
+		c := q[i]
+		// Whitespace
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
+			continue
+		}
+		// Line comment --
+		if c == '-' && i+1 < n && q[i+1] == '-' {
+			i += 2
+			for i < n && q[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Block comment /* ... */
+		if c == '/' && i+1 < n && q[i+1] == '*' {
+			end := strings.Index(q[i+2:], "*/")
+			if end < 0 {
+				return nil, errors.New("unterminated SQL block comment")
+			}
+			i += 2 + end + 2
+			continue
+		}
+		// Single-quoted string literal, double-quoted or backtick identifier
+		if c == '\'' || c == '"' || c == '`' {
+			quote := c
+			start := i
+			i++
+			closed := false
+			for i < n {
+				if q[i] == quote {
+					if i+1 < n && q[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return nil, errors.New("unterminated SQL quoted literal")
+			}
+			tokens = append(tokens, sqlToken{kind: sqlLiteral, text: q[start:i]})
+			continue
+		}
+		// Bracket-quoted identifier [...]
+		if c == '[' {
+			start := i
+			end := strings.IndexByte(q[i+1:], ']')
+			if end < 0 {
+				return nil, errors.New("unterminated SQL bracket identifier")
+			}
+			i += 1 + end + 1
+			tokens = append(tokens, sqlToken{kind: sqlLiteral, text: q[start:i]})
+			continue
+		}
+		// Word / identifier
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+			start := i
+			i++
+			for i < n && ((q[i] >= 'a' && q[i] <= 'z') || (q[i] >= 'A' && q[i] <= 'Z') || (q[i] >= '0' && q[i] <= '9') || q[i] == '_') {
+				i++
+			}
+			tokens = append(tokens, sqlToken{kind: sqlWord, text: q[start:i]})
+			continue
+		}
+		switch c {
+		case ';':
+			tokens = append(tokens, sqlToken{kind: sqlSemi, text: ";"})
+		case '=':
+			tokens = append(tokens, sqlToken{kind: sqlEq, text: "="})
+		case '(':
+			tokens = append(tokens, sqlToken{kind: sqlLParen, text: "("})
+		case ')':
+			tokens = append(tokens, sqlToken{kind: sqlRParen, text: ")"})
+		case '.':
+			tokens = append(tokens, sqlToken{kind: sqlDot, text: "."})
+		default:
+			tokens = append(tokens, sqlToken{kind: sqlOther, text: q[i : i+1]})
+		}
+		i++
+	}
+	return tokens, nil
 }
 
 func containsUnquotedAny(s string, needles ...string) bool {
@@ -1423,33 +2397,6 @@ func splitUnquotedDoubleAmp(s string) []string {
 	}
 	out = append(out, s[start:])
 	return out
-}
-
-func unquoteSingleOrPlain(arg string) (string, bool) {
-	if arg == "" {
-		return "", false
-	}
-	if strings.HasPrefix(arg, "'") && strings.HasSuffix(arg, "'") && len(arg) >= 2 {
-		// Standard POSIX single-quote unescape ('\'')
-		inner := arg[1 : len(arg)-1]
-		var b strings.Builder
-		for i := 0; i < len(inner); i++ {
-			if inner[i] == '\'' {
-				if strings.HasPrefix(inner[i:], `'\''`) {
-					b.WriteByte('\'')
-					i += 3
-					continue
-				}
-				return "", false
-			}
-			b.WriteByte(inner[i])
-		}
-		return b.String(), true
-	}
-	if strings.ContainsAny(arg, " \t'\"$&;|<>()*?[]") {
-		return "", false
-	}
-	return arg, true
 }
 
 // --- Path, UTF-8, MIME, Process & Detection Helpers ---
@@ -1640,10 +2587,23 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func runCommandCapped(ctx context.Context, dir string, maxBytes int, name string, args ...string) ([]byte, error) {
+	return runCommandCappedOpts(ctx, dir, maxBytes, false, name, args...)
+}
+
+func runCommandCappedOpts(ctx context.Context, dir string, maxBytes int, allowExit1WithOutput bool, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+
 	stdout := &limitedBuffer{max: maxBytes}
 	stderr := &limitedBuffer{max: 64 * 1024}
 	cmd.Stdout = stdout
@@ -1652,6 +2612,12 @@ func runCommandCapped(ctx context.Context, dir string, maxBytes int, name string
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if allowExit1WithOutput {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && stdout.buf.Len() > 0 {
+				return stdout.buf.Bytes(), nil
+			}
 		}
 		errMsg := strings.TrimSpace(stderr.buf.String())
 		if errMsg != "" {

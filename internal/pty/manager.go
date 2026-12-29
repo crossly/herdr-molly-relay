@@ -33,6 +33,16 @@ var (
 // FrameCallback receives normalized PTY status and terminal frame envelopes.
 type FrameCallback func(env protocol.Envelope)
 
+// OpenOptions configures a `herdr terminal session` subprocess.
+type OpenOptions struct {
+	SID      string `json:"sid"`
+	PaneID   string `json:"pane_id"`
+	Cols     int    `json:"cols"`
+	Rows     int    `json:"rows"`
+	Takeover bool   `json:"takeover"`
+	Session  string `json:"session,omitempty"`
+}
+
 // Manager owns active `herdr terminal session` subprocesses keyed by sid.
 type Manager struct {
 	herdrBin string
@@ -130,11 +140,48 @@ func NewManager(herdrBin string) *Manager {
 // Open launches a `herdr terminal session` for paneID under sid.
 // If sid already exists, the existing session is cleanly closed first.
 func (m *Manager) Open(ctx context.Context, sid, paneID string, cols, rows int, takeover bool, onFrame FrameCallback) error {
+	return m.OpenWithOptions(ctx, OpenOptions{
+		SID:      sid,
+		PaneID:   paneID,
+		Cols:     cols,
+		Rows:     rows,
+		Takeover: takeover,
+	}, onFrame)
+}
+
+// OpenWithSession launches a `herdr terminal session` for paneID under sid,
+// targeting the given herdr session when non-empty and not "default".
+func (m *Manager) OpenWithSession(ctx context.Context, sid, paneID string, cols, rows int, takeover bool, session string, onFrame FrameCallback) error {
+	return m.OpenWithOptions(ctx, OpenOptions{
+		SID:      sid,
+		PaneID:   paneID,
+		Cols:     cols,
+		Rows:     rows,
+		Takeover: takeover,
+		Session:  session,
+	}, onFrame)
+}
+
+// OpenWithOptions launches a `herdr terminal session` configured by opts.
+// If opts.SID already exists, the existing session is cleanly closed first.
+func (m *Manager) OpenWithOptions(ctx context.Context, opts OpenOptions, onFrame FrameCallback) error {
+	sid := opts.SID
+	paneID := opts.PaneID
+	cols := opts.Cols
+	rows := opts.Rows
+	takeover := opts.Takeover
+	sessionName := strings.TrimSpace(opts.Session)
+
 	if strings.TrimSpace(sid) == "" {
 		return errors.New("pty sid must not be empty")
 	}
 	if strings.TrimSpace(paneID) == "" {
 		return errors.New("pty pane_id must not be empty")
+	}
+	if sessionName != "" && sessionName != "default" {
+		if strings.ContainsAny(sessionName, `/\`) || sessionName == "." || sessionName == ".." || strings.HasPrefix(sessionName, "-") {
+			return fmt.Errorf("invalid pty session name: %q", sessionName)
+		}
 	}
 	if cols <= 0 {
 		cols = defaultCols
@@ -150,20 +197,23 @@ func (m *Manager) Open(ctx context.Context, sid, paneID string, cols, rows int, 
 	m.Close(sid)
 
 	var args []string
+	if sessionName != "" && sessionName != "default" {
+		args = append(args, "--session", sessionName)
+	}
 	if takeover {
 		// CRITICAL: <paneID> MUST come BEFORE --takeover for herdr 0.9.5 CLI parsing.
-		args = []string{
+		args = append(args,
 			"terminal", "session", "control", paneID,
 			"--takeover",
 			"--cols", strconv.Itoa(cols),
 			"--rows", strconv.Itoa(rows),
-		}
+		)
 	} else {
-		args = []string{
+		args = append(args,
 			"terminal", "session", "observe", paneID,
 			"--cols", strconv.Itoa(cols),
 			"--rows", strconv.Itoa(rows),
-		}
+		)
 	}
 
 	sessCtx, cancel := context.WithCancel(ctx)

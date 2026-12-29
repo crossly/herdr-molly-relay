@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -10,7 +11,11 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-const defaultDebounceInterval = 60 * time.Millisecond
+const (
+	defaultDebounceInterval = 60 * time.Millisecond
+	// MaxWatches is the default global cap on concurrently watched transcript panes.
+	MaxWatches = 512
+)
 
 // DeltaEvent notifies subscribers when a watched transcript file changes on disk.
 type DeltaEvent struct {
@@ -23,24 +28,24 @@ type DeltaEvent struct {
 type watchedPane struct {
 	paneID  string
 	path    string
-	dir     string
 	realDir string
 	base    string
 	timer   *time.Timer
 }
 
-// Watcher watches transcript files by monitoring their parent directories with fsnotify
+// Watcher watches transcript files by monitoring their canonicalized parent directories with fsnotify
 // and coalescing bursts of writes with a 60ms per-pane debounce window.
 type Watcher struct {
 	fsw      *fsnotify.Watcher
 	onDelta  func(DeltaEvent)
 	debounce time.Duration
 
-	mu       sync.Mutex
-	closed   bool
-	panes    map[string]*watchedPane
-	dirPanes map[string]map[string]*watchedPane
-	dirRefs  map[string]int
+	mu         sync.Mutex
+	closed     bool
+	maxWatches int
+	panes      map[string]*watchedPane
+	dirPanes   map[string]map[string]*watchedPane
+	dirRefs    map[string]int
 
 	done chan struct{}
 }
@@ -52,20 +57,34 @@ func NewWatcher(onDelta func(DeltaEvent)) (*Watcher, error) {
 		return nil, err
 	}
 	w := &Watcher{
-		fsw:      fsw,
-		onDelta:  onDelta,
-		debounce: defaultDebounceInterval,
-		panes:    make(map[string]*watchedPane),
-		dirPanes: make(map[string]map[string]*watchedPane),
-		dirRefs:  make(map[string]int),
-		done:     make(chan struct{}),
+		fsw:        fsw,
+		onDelta:    onDelta,
+		debounce:   defaultDebounceInterval,
+		maxWatches: MaxWatches,
+		panes:      make(map[string]*watchedPane),
+		dirPanes:   make(map[string]map[string]*watchedPane),
+		dirRefs:    make(map[string]int),
+		done:       make(chan struct{}),
 	}
 	go w.loop()
 	return w, nil
 }
 
+// SetMaxWatches updates the maximum number of concurrently watched panes.
+// Values <= 0 reset to MaxWatches.
+func (w *Watcher) SetMaxWatches(limit int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if limit <= 0 {
+		w.maxWatches = MaxWatches
+	} else {
+		w.maxWatches = limit
+	}
+}
+
 // Watch registers or updates a transcript watch for paneID on absPath.
-// Watching the parent directory ensures atomic rename, truncate, and create operations are detected.
+// Watching the canonicalized parent directory ensures atomic rename, truncate, and create operations
+// are detected without refcount splits across symlinks (e.g. macOS /tmp vs /private/tmp).
 func (w *Watcher) Watch(paneID, absPath string) error {
 	if paneID == "" {
 		return errors.New("paneID is empty")
@@ -96,32 +115,42 @@ func (w *Watcher) Watch(paneID, absPath string) error {
 		return errors.New("watcher is closed")
 	}
 
-	if existing, ok := w.panes[paneID]; ok {
-		if existing.path == cleanPath {
-			return nil
-		}
-		w.unwatchLocked(paneID)
+	existing, hasExisting := w.panes[paneID]
+	if hasExisting && existing.path == cleanPath {
+		return nil
 	}
 
-	if w.dirRefs[dir] == 0 {
-		if err := w.fsw.Add(dir); err != nil {
+	maxW := w.maxWatches
+	if maxW <= 0 {
+		maxW = MaxWatches
+	}
+	if !hasExisting && len(w.panes) >= maxW {
+		return fmt.Errorf("transcript watch limit (%d) exceeded", maxW)
+	}
+
+	if w.dirRefs[realDir] == 0 {
+		if err := w.fsw.Add(realDir); err != nil {
 			return err
 		}
+	}
+	// Reserve refcount on realDir before unwatching old entry so same-dir re-watches never flap fsnotify.
+	w.dirRefs[realDir]++
+
+	if hasExisting {
+		w.unwatchLocked(paneID)
 	}
 
 	wp := &watchedPane{
 		paneID:  paneID,
 		path:    cleanPath,
-		dir:     dir,
 		realDir: realDir,
 		base:    base,
 	}
 	w.panes[paneID] = wp
-	w.dirRefs[dir]++
-	if w.dirPanes[dir] == nil {
-		w.dirPanes[dir] = make(map[string]*watchedPane)
+	if w.dirPanes[realDir] == nil {
+		w.dirPanes[realDir] = make(map[string]*watchedPane)
 	}
-	w.dirPanes[dir][paneID] = wp
+	w.dirPanes[realDir][paneID] = wp
 	return nil
 }
 
@@ -146,17 +175,17 @@ func (w *Watcher) unwatchLocked(paneID string) {
 	}
 	delete(w.panes, paneID)
 
-	if m := w.dirPanes[wp.dir]; m != nil {
+	if m := w.dirPanes[wp.realDir]; m != nil {
 		delete(m, paneID)
 		if len(m) == 0 {
-			delete(w.dirPanes, wp.dir)
+			delete(w.dirPanes, wp.realDir)
 		}
 	}
 
-	w.dirRefs[wp.dir]--
-	if w.dirRefs[wp.dir] <= 0 {
-		delete(w.dirRefs, wp.dir)
-		_ = w.fsw.Remove(wp.dir)
+	w.dirRefs[wp.realDir]--
+	if w.dirRefs[wp.realDir] <= 0 {
+		delete(w.dirRefs, wp.realDir)
+		_ = w.fsw.Remove(wp.realDir)
 	}
 }
 
@@ -207,6 +236,10 @@ func (w *Watcher) handleEvent(ev fsnotify.Event) {
 	}
 	evPath := filepath.Clean(ev.Name)
 	evDir := filepath.Clean(filepath.Dir(evPath))
+	evRealDir := evDir
+	if rp, err := filepath.EvalSymlinks(evDir); err == nil {
+		evRealDir = filepath.Clean(rp)
+	}
 	evBase := filepath.Base(evPath)
 
 	w.mu.Lock()
@@ -216,8 +249,8 @@ func (w *Watcher) handleEvent(ev fsnotify.Event) {
 		return
 	}
 
-	// Fast path: direct match on watched directory key.
-	if m, ok := w.dirPanes[evDir]; ok {
+	// Canonicalized directory lookup.
+	if m, ok := w.dirPanes[evRealDir]; ok {
 		for _, wp := range m {
 			if wp.base == evBase {
 				w.scheduleFlushLocked(wp)
@@ -225,11 +258,13 @@ func (w *Watcher) handleEvent(ev fsnotify.Event) {
 		}
 		return
 	}
-
-	// Fallback path: handle symlink-resolved directory differences (e.g. /var -> /private/var on macOS).
-	for _, wp := range w.panes {
-		if wp.base == evBase && (wp.realDir == evDir || wp.path == evPath) {
-			w.scheduleFlushLocked(wp)
+	if evDir != evRealDir {
+		if m, ok := w.dirPanes[evDir]; ok {
+			for _, wp := range m {
+				if wp.base == evBase {
+					w.scheduleFlushLocked(wp)
+				}
+			}
 		}
 	}
 }

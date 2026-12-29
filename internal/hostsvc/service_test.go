@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -252,10 +253,9 @@ func TestReadBinary(t *testing.T) {
 		t.Errorf("base64 round-trip mismatch: %v", err)
 	}
 
-	// Truncation check
-	trunc, err := svc.ReadBinary("~/icon.png", 4)
-	if err != nil || trunc.SizeBytes != 4 {
-		t.Fatalf("expected truncated size 4, got %+v, err=%v", trunc, err)
+	// Oversized file must return an explicit error rather than silently truncating
+	if res, err := svc.ReadBinary("~/icon.png", 4); err == nil {
+		t.Fatalf("expected oversize error for maxBytes=4, got %+v", res)
 	}
 }
 
@@ -653,7 +653,7 @@ func TestExecReadOnlyAllowlisted(t *testing.T) {
 		t.Errorf("agy models should be allowlisted: %v", err)
 	}
 
-	// 7. Destructive and non-allowlisted commands MUST be rejected
+	// 7. Destructive, shell-injection, quoted-flag, and relative-redirect commands MUST be rejected
 	rejected := []string{
 		"rm -rf /tmp/foo",
 		"sudo ls",
@@ -669,18 +669,280 @@ func TestExecReadOnlyAllowlisted(t *testing.T) {
 		"mv " + projDir + " /tmp/moved",
 		"echo pwn > /tmp/pwn.txt",
 		"find '" + projDir + "' -delete",
+		"find '" + projDir + "' '-delete'",
+		`find '` + projDir + `' -'delete'`,
 		"find '" + projDir + "' -exec rm -rf {} \\;",
+		`find '` + projDir + `' '-exec' sh -c id ';'`,
+		`find '` + projDir + `' "-execdir" rm {} ';'`,
+		`find '` + projDir + `' -'ok' rm {} ';'`,
+		`find '` + projDir + `' -'okdir' rm {} ';'`,
+		`find '` + projDir + `' -'fprint' .zshrc`,
+		`find '` + projDir + `' -'fls' .zshrc`,
+		`find '` + projDir + `' -L -type f`,
+		`find '/etc' -type f -name 'passwd'`,
+		`find . -type f`,
+		`find '` + projDir + `' -type f > .zshrc`,
+		`find '` + projDir + `' -type f >> .zshrc`,
+		`find '` + projDir + `' -type f | head -n 5 > .zshrc`,
+		`find '` + projDir + `' -type f | sort -o .zshrc`,
 		"find '" + projDir + "' -type f; rm -rf /",
 		"find '" + projDir + "' -type f | xargs rm",
 		"find '" + projDir + "' -name $(whoami)",
+		`find '` + projDir + `' -name "$(whoami)"`,
 		"find '" + projDir + "' -name `id`",
 		"mkdir -p -- '/etc/evil-herdr'",
+		"mkdir -p -- '" + newDir + "' > .zshrc",
+		"mkdir -p -- '" + newDir + "' && printf '%s' '/etc/other'",
 		"cat /etc/passwd",
 		"sqlite3 -json '" + home + "/a.db' '.shell id'",
+		"sqlite3 -cmd '.shell id' -json '" + home + "/a.db' 'SELECT 1'",
+		"sqlite3 -json '/etc/a.db' 'SELECT 1'",
+		"sqlite3 -json '" + home + "/a.db' 'SELECT 1; DELETE FROM sessions;'",
+		"sqlite3 -json '" + home + "/a.db' 'PRAGMA writable_schema=ON'",
+		"sqlite3 -json '" + home + "/a.db' 'SELECT 1' > .zshrc",
+		`for dir in '` + projDir + `' > .zshrc; do printf '%s\t%s\t%s\t%s\n' "$dir" "$st" "$ic" "$mt"; done`,
+		`for dir in '` + projDir + `'; do echo pwn > .zshrc; printf '%s\t%s\t%s\t%s\n' "$dir" "$st" "$ic" "$mt"; done`,
+		`if [ -n "$XDG_DATA_HOME" ] && [ -f "$XDG_DATA_HOME/opencode/opencode.db" ]; then echo "$XDG_DATA_HOME/opencode/opencode.db"; id; fi`,
+		`agy models > .zshrc`,
 	}
 	for _, cmd := range rejected {
 		if _, err := svc.ExecReadOnlyAllowlisted(ctx, cmd, 2000); err == nil {
 			t.Errorf("dangerous/disallowed command was NOT rejected: %q", cmd)
 		}
+	}
+}
+
+func TestSandboxFailClosedAndCustomUploadRoot(t *testing.T) {
+	failFn := func() (string, error) {
+		return "", errors.New("no home available")
+	}
+
+	// 1. Both os.UserHomeDir and user.Current fail -> fail closed, NEVER fall back to "/".
+	closedSvc := newServiceWithResolvers("", nil, failFn, failFn)
+	if closedSvc.HomeDir() != "" {
+		t.Fatalf("expected empty HomeDir when resolvers fail, got %q", closedSvc.HomeDir())
+	}
+	for _, p := range []string{"/", "/etc/passwd", "~", "~/file.txt", "/tmp/herdr-uploads/a.png"} {
+		if res, err := closedSvc.ResolveAllowedPath(p); err == nil {
+			t.Errorf("fail-closed sandbox unexpectedly allowed %q -> %q", p, res)
+		}
+	}
+
+	// 2. Fallback to os/user.Current when os.UserHomeDir fails.
+	fallbackHome := t.TempDir()
+	fbSvc := newServiceWithResolvers("", nil, failFn, func() (string, error) { return fallbackHome, nil })
+	if fbSvc.HomeDir() != filepath.Clean(fallbackHome) {
+		t.Fatalf("expected user.Current fallback %q, got %q", fallbackHome, fbSvc.HomeDir())
+	}
+	if _, err := fbSvc.ResolveAllowedPath(filepath.Join(fallbackHome, "ok.txt")); err != nil {
+		t.Fatalf("expected fallback home path allowed: %v", err)
+	}
+
+	// 3. Custom uploadRoot passed via extraAllowedRoots is permitted while unrelated dirs stay rejected.
+	home := t.TempDir()
+	customUpload := t.TempDir()
+	otherDir := t.TempDir()
+	svc := NewService(home, customUpload)
+
+	target := filepath.Join(customUpload, "pane1", "shot.png")
+	got, err := svc.ResolveAllowedPath(target)
+	if err != nil || got != filepath.Clean(target) {
+		t.Fatalf("expected custom uploadRoot path allowed, got (%q, %v)", got, err)
+	}
+	if _, err := svc.ResolveAllowedPath(filepath.Join(otherDir, "secret.txt")); err == nil {
+		t.Errorf("unrelated directory outside home and uploadRoot must remain rejected")
+	}
+}
+
+func TestReadChunkSingleByteEmojiNoInfiniteLoop(t *testing.T) {
+	home := t.TempDir()
+	svc := NewService(home)
+
+	content := "🚀🎉你好"
+	p := filepath.Join(home, "emoji.txt")
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Passing maxBytes=1 must clamp up to utf8.UTFMax (4) so every step makes forward progress.
+	var rebuilt strings.Builder
+	var off int64
+	for steps := 0; steps < 20; steps++ {
+		ch, err := svc.ReadChunk(p, off, 1, false)
+		if err != nil {
+			t.Fatalf("ReadChunk failed at offset %d: %v", off, err)
+		}
+		if !utf8.ValidString(ch.UTF8Text) {
+			t.Fatalf("invalid UTF-8 returned at offset %d: %x", off, []byte(ch.UTF8Text))
+		}
+		if !ch.EOF && ch.NextOffset <= off {
+			t.Fatalf("ReadChunk made zero progress with EOF=false at offset %d: %+v", off, ch)
+		}
+		rebuilt.WriteString(ch.UTF8Text)
+		off = ch.NextOffset
+		if ch.EOF {
+			break
+		}
+	}
+	if rebuilt.String() != content {
+		t.Fatalf("reassembled=%q want %q", rebuilt.String(), content)
+	}
+}
+
+func TestSqliteQueryHardeningAndEmptyJSONArray(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 binary not found")
+	}
+	home := t.TempDir()
+	svc := NewService(home)
+	dbPath := filepath.Join(home, "hardened.db")
+
+	initCmd := exec.Command("sqlite3", dbPath, "CREATE TABLE items (id TEXT, val TEXT); INSERT INTO items VALUES ('1', 'a;b');")
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 init failed: %v\n%s", err, out)
+	}
+
+	// 1. Empty query result must return "[]" instead of "".
+	emptyOut, err := svc.SqliteQuery(context.Background(), dbPath, "SELECT * FROM items WHERE id = 'nonexistent';")
+	if err != nil {
+		t.Fatalf("SqliteQuery empty failed: %v", err)
+	}
+	if emptyOut != "[]" {
+		t.Fatalf("expected \"[]\" for 0 rows, got %q", emptyOut)
+	}
+
+	// 2. Semicolon inside string literal is allowed.
+	semiLitOut, err := svc.SqliteQuery(context.Background(), dbPath, "SELECT id, val FROM items WHERE val = 'a;b';")
+	if err != nil || !strings.Contains(semiLitOut, "a;b") {
+		t.Fatalf("semicolon inside string literal should succeed: out=%q err=%v", semiLitOut, err)
+	}
+
+	// 3. Read-only introspection PRAGMA is allowed.
+	pragmaOut, err := svc.SqliteQuery(context.Background(), dbPath, "PRAGMA table_info(items);")
+	if err != nil || !strings.Contains(pragmaOut, "val") {
+		t.Fatalf("read-only PRAGMA table_info should succeed: out=%q err=%v", pragmaOut, err)
+	}
+
+	// 4. Multi-statement semicolons and write-side-effect PRAGMAs MUST be rejected.
+	badQueries := []string{
+		"SELECT 1; SELECT 2",
+		"SELECT 1; DELETE FROM items;",
+		"SELECT 1; ATTACH DATABASE '/tmp/pwn.db' AS pwn;",
+		"SELECT 1;;",
+		"PRAGMA writable_schema = ON",
+		"PRAGMA journal_mode = DELETE",
+		"PRAGMA journal_mode(DELETE)",
+		"PRAGMA user_version = 42",
+		"PRAGMA user_version(42)",
+		"PRAGMA wal_checkpoint(TRUNCATE)",
+		"PRAGMA optimize",
+		"WITH c AS (SELECT 1) DELETE FROM items",
+		"EXPLAIN DELETE FROM items",
+	}
+	for _, q := range badQueries {
+		if _, err := svc.SqliteQuery(context.Background(), dbPath, q); err == nil {
+			t.Errorf("dangerous SQL query was NOT rejected: %q", q)
+		}
+	}
+
+	// 5. Also verify ExecReadOnlyAllowlisted routes sqlite3 through SqliteQuery cleanly.
+	execSQL := "sqlite3 -json '" + dbPath + "' \"SELECT id FROM items WHERE id='missing';\" 2>/dev/null"
+	execOut, err := svc.ExecReadOnlyAllowlisted(context.Background(), execSQL, 4000)
+	if err != nil || execOut != "[]" {
+		t.Fatalf("ExecReadOnlyAllowlisted sqlite3 failed: out=%q err=%v", execOut, err)
+	}
+}
+
+func TestGitStatusUpstreamAndNonASCIIPaths(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not found")
+	}
+	home := t.TempDir()
+	svc := NewService(home)
+	ctx := context.Background()
+
+	bare := filepath.Join(home, "remote.git")
+	repo := filepath.Join(home, "work")
+	if err := os.MkdirAll(bare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	runGit(bare, "init", "--bare", "-b", "main")
+	runGit(repo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "init.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(repo, "add", ".")
+	runGit(repo, "commit", "-m", "init")
+	runGit(repo, "remote", "add", "origin", bare)
+	runGit(repo, "push", "-u", "origin", "main")
+
+	// Add an untracked non-ASCII filename to verify -c core.quotepath=false.
+	utf8File := "测试文件.txt"
+	if err := os.WriteFile(filepath.Join(repo, utf8File), []byte("你好\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := svc.GitStatus(ctx, repo)
+	if err != nil {
+		t.Fatalf("GitStatus failed: %v", err)
+	}
+	if st.Upstream != "origin/main" {
+		t.Errorf("Upstream = %q, want %q", st.Upstream, "origin/main")
+	}
+	if len(st.Untracked) != 1 || st.Untracked[0] != utf8File {
+		t.Errorf("Untracked = %v, want [%q] (unquoted UTF-8)", st.Untracked, utf8File)
+	}
+}
+
+func TestExecReadOnlyAllowlistedXdgProbePureGo(t *testing.T) {
+	home := t.TempDir()
+	svc := NewService(home)
+	xdgDir := filepath.Join(home, ".local", "share")
+	dbPath := filepath.Join(xdgDir, "opencode", "opencode.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath, []byte("sqlite"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("XDG_DATA_HOME", xdgDir)
+	cmd := `if [ -n "$XDG_DATA_HOME" ] && [ -f "$XDG_DATA_HOME/opencode/opencode.db" ]; then echo "$XDG_DATA_HOME/opencode/opencode.db"; fi`
+	out, err := svc.ExecReadOnlyAllowlisted(context.Background(), cmd, 3000)
+	if err != nil {
+		t.Fatalf("XDG probe failed: %v", err)
+	}
+	if strings.TrimSpace(out) != dbPath {
+		t.Fatalf("XDG probe output = %q, want %q", out, dbPath)
+	}
+
+	// XDG_DATA_HOME pointing outside sandbox must fail closed (empty output, no leak).
+	outside := t.TempDir()
+	outDB := filepath.Join(outside, "opencode", "opencode.db")
+	_ = os.MkdirAll(filepath.Dir(outDB), 0o755)
+	_ = os.WriteFile(outDB, []byte("sqlite"), 0o644)
+	t.Setenv("XDG_DATA_HOME", outside)
+	out2, err := svc.ExecReadOnlyAllowlisted(context.Background(), cmd, 3000)
+	if err != nil || out2 != "" {
+		t.Fatalf("outside XDG_DATA_HOME should return empty, got (%q, %v)", out2, err)
 	}
 }
